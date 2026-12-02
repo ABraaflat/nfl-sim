@@ -1811,7 +1811,7 @@ body{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Arial,sans-serif;colo
 #mid{text-align:center;font-size:13px;color:#aab;line-height:1.35;flex:none}
 #mid b{color:#f1f3f6;font-size:15px}
 #fieldbox{position:relative;width:100%}
-canvas#field{display:block;width:100%;border-radius:8px;background:#2b6b34;touch-action:manipulation}
+canvas#field{display:block;width:100%;border-radius:8px;background:#2b6b34;touch-action:pan-y}
 #banner{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);pointer-events:none;text-align:center;opacity:0;transition:opacity .25s;background:rgba(10,12,16,.82);border-radius:12px;padding:10px 22px;white-space:nowrap}
 #banner b{display:block;font-size:26px;letter-spacing:.5px}
 #banner span{font-size:13px;color:#d6dbe3}
@@ -1846,6 +1846,12 @@ tr.key td.tx{font-weight:600}
 .hint{font-size:12px;color:#8a93a3;margin-top:8px;line-height:1.4}
 @keyframes pop{0%{transform:scale(1)}30%{transform:scale(1.5);color:#f5c518}100%{transform:scale(1)}}
 .score.pop{animation:pop .9s ease-out}
+#wxline{display:none;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:#aab;margin:0 0 6px}
+#wxarrow{display:inline-block;color:#8fb3ff;font-size:14px}
+@media (pointer:coarse){button,select{min-height:46px;font-size:15px;padding:10px 13px}.flt button{min-height:38px}input[type=range]{height:38px}label.opt{font-size:14px;gap:7px}label.opt input{width:20px;height:20px}}
+html.fsmode,html.fsmode body{background:#0b1220;overscroll-behavior:contain}
+#wrap.fs{max-width:none;border-radius:0;min-height:100vh}
+@media (max-height:520px) and (orientation:landscape){#wrap.fs{padding:6px}#wrap.fs .cols,#wrap.fs .hint{display:none}#wrap.fs #info{min-height:30px;font-size:14px}#wrap.fs #ctl{margin:4px 0}}
 @media (max-width:640px){th,td{padding:5px 4px;font-size:12px}.team{font-size:15px}.score{font-size:28px}button,select{padding:8px 9px;font-size:13px}#banner b{font-size:20px}}
 </style>
 <div id="wrap">
@@ -1854,6 +1860,7 @@ tr.key td.tx{font-weight:600}
     <div id="mid"></div>
     <div class="team"><span class="score" id="scoreA">0</span><span class="nm" id="nameA"></span><div class="chip" id="chipA"></div></div>
   </div>
+  <div id="wxline"></div>
   <div id="fieldbox"><canvas id="field"></canvas><div id="banner"></div></div>
   <canvas id="strip"></canvas>
   <div id="info"></div>
@@ -1869,6 +1876,9 @@ tr.key td.tx{font-weight:600}
     <select id="spd" title="Speed"><option value="0.5">0.5x</option><option value="1">1x</option><option value="2" selected>2x</option><option value="4">4x</option><option value="8">8x</option></select>
     <label class="opt"><input type="checkbox" id="rts" checked> Routes</label>
     <label class="opt"><input type="checkbox" id="cel" checked> Celebrate</label>
+    <label class="opt"><input type="checkbox" id="bat"> Battery saver</label>
+    <select id="wxsel" title="Weather (just for looks, it does not change the game)"><option value="auto">Weather: auto</option><option value="clear">Weather: clear</option><option value="rain">Weather: rain</option><option value="snow">Weather: snow</option><option value="windy">Weather: windy</option></select>
+    <button id="bFs" title="Fill the screen (rotate your phone for a wider field)">&#9974; Expand</button>
     <input type="range" id="slider" min="1" value="1">
   </div>
   <div class="cols">
@@ -1878,7 +1888,7 @@ tr.key td.tx{font-weight:600}
       <div id="listbox"><table id="list"></table></div>
     </div>
   </div>
-  <div class="hint">Tap or click any player for his stats so far. Tap the field to pause or resume. Click the win-chance chart, a play in the list, or drag the slider to jump around. Keys: space = play/pause, arrows = step plays. Home team attacks to the right (or up on a phone).</div>
+  <div class="hint">Tap or click any player for his stats so far. Tap the field to pause or resume. On a phone, swipe the field left or right to step plays, and use Expand to fill the screen (rotate for a wider field). Click the win-chance chart, a play in the list, or drag the slider to jump around. Keys: space = play/pause, arrows = step plays. Home team attacks to the right (or up on a phone).</div>
 </div>
 <script>
 const G = __DATA__;
@@ -1887,6 +1897,8 @@ const FW = 53.3, CY = FW / 2;
 const $ = id => document.getElementById(id);
 const cv = $('field'), cx = cv.getContext('2d'), sc = $('strip'), sx = sc.getContext('2d');
 const wc = $('wp'), wx = wc.getContext('2d');
+let lastW = 0, lastH = 0, fsOn = false, batOn = false, visible = true, dirty = 8, lastDraw = 0, swiped = 0, wxMode = 'auto', wxP = [], wxS = [];
+const poke = () => { dirty = 8; };
 let vertical = false, cssW = 1000, cssH = 444, ppy = 8.3, dpr = 1, VIEW = 42, camX = 50, camTarget = 50;
 let pi = 0, t = 0, playing = false, speed = 2, last = null, cur = null, phase = 'play', holdT = 0, parts = [], pdt = 16;
 let celebOn = true, routesOn = true, filt = 'all', selected = null, celebrated = -1;
@@ -1900,16 +1912,17 @@ $('slider').max = NP;
 
 // ---------- layout ----------
 function resize(){
-  const box = $('fieldbox'); let w = Math.floor(box.clientWidth || 600);
-  vertical = w < 640; dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  poke(); const box = $('fieldbox'); let w = Math.floor(box.clientWidth || 600); lastW = w;
+  vertical = w < 640; dpr = Math.min(window.devicePixelRatio || 1, batOn ? 1.5 : 2.5);
   VIEW = vertical ? 44 : 120;
   if (vertical){ ppy = w / FW; cssH = Math.round(ppy * VIEW); } else { ppy = w / VIEW; cssH = Math.round(ppy * FW); }
   cssW = w; cv.style.height = cssH + 'px'; cv.width = Math.round(w * dpr); cv.height = Math.round(cssH * dpr);
   const sw = $('strip').clientWidth || w; sc.width = Math.round(sw * dpr); sc.height = Math.round(46 * dpr);
   const ww = wc.clientWidth || w; wc.style.height = (vertical ? 150 : 170) + 'px'; wc.width = Math.round(ww * dpr); wc.height = Math.round((vertical ? 150 : 170) * dpr);
+  wxInit();
   fit();
 }
-function fit(){ try { const h = document.documentElement.scrollHeight + 4; if (window.frameElement) window.frameElement.style.height = h + 'px'; } catch (e) {} }
+function fit(){ if (fsOn) return; try { const h = Math.ceil($('wrap').getBoundingClientRect().height) + 8; if (Math.abs(h - lastH) > 2){ lastH = h; if (window.frameElement) window.frameElement.style.height = h + 'px'; } } catch (e) {} }   // measure the content itself, never the frame, so the frame can't keep growing
 function S(X, Y){ return vertical ? [Y * ppy, cssH / 2 - (X - camX) * ppy] : [(X + 10) * ppy, Y * ppy]; }
 
 // ---------- field drawing ----------
@@ -1953,9 +1966,10 @@ function bpos(b, tm){
 
 function nameSlots(p){
   const ro = G.rost[p.team] || {qb: 'QB', rb: [], wr: [], te: [], pos: {}};
-  const nm = {QB: ro.qb, RB: ro.rb[0] || 'RB', WR1: ro.wr[0] || 'WR', WR2: ro.wr[1] || 'WR', WR3: ro.wr[2] || 'WR', TE: ro.te[0] || 'TE'};
+  const isQ = n => !!n && (n === ro.qb || (ro.qbs || []).indexOf(n) >= 0);
+  const nm = {QB: isQ(p.who) ? p.who : ro.qb, RB: ro.rb[0] || 'RB', WR1: ro.wr[0] || 'WR', WR2: ro.wr[1] || 'WR', WR3: ro.wr[2] || 'WR', TE: ro.te[0] || 'TE'};
   function place(n){
-    if (!n || n === ro.qb) return null;
+    if (!n || isQ(n)) return null;
     const pos = ro.pos[n];
     if (pos === 'RB' || pos === 'FB'){ nm.RB = n; return 'RB'; }
     if (pos === 'TE'){ nm.TE = n; return 'TE'; }
@@ -1963,7 +1977,7 @@ function nameSlots(p){
     nm.WR3 = n; return 'WR3';
   }
   const sw = place(p.who), st = place(p.tgt);
-  return {nm, slotWho: p.who === ro.qb ? 'QB' : sw, slotTgt: st};
+  return {nm, slotWho: isQ(p.who) ? 'QB' : sw, slotTgt: st};
 }
 
 function formation(p, X0, d, kick){
@@ -1995,7 +2009,7 @@ function buildPlay(p){
   function lineWork(tEnd, push){ ['OL1', 'OL2', 'OL3', 'OL4', 'OL5', 'TE'].forEach(k => { const e = O[k]; go(e, snap, snap + 500, e.x0 + d * push, e.y0 + (r() - .5)); }); ['DL1', 'DL2', 'DL3', 'DL4'].forEach(k => { const e = D[k]; go(e, snap, snap + 500, e.x0 - d * push * .5, e.y0 + (r() - .5) * 1.2); }); }
   const ty = p.type;
   if (ty === 'run' || ty === 'fum' || ty === 'twopt'){
-    const qbCarry = p.who === G.rost[off].qb;
+    const qbCarry = p.who === G.rost[off].qb || (G.rost[off].qbs || []).indexOf(p.who) >= 0;
     const car = qbCarry ? O.QB : O.RB; carrier = car;
     const g = (ty === 'twopt') ? (p.good ? 2 : 0) : p.yds;
     let xe = (ty === 'fum') ? X0 + d * clamp(r() * 4, 0, 4) : X1; if (p.td) xe = endZ + d * 3.5;
@@ -2138,7 +2152,7 @@ function lineFor(name, team, upto){
   if (rc[0]) out.push('Receiving: ' + rc[1] + ' rec on ' + rc[0] + ' tgt, ' + rc[2] + ' yds' + (rc[3] ? ', ' + rc[3] + ' TD' : ''));
   return out;
 }
-function showCard(e){
+function showCard(e){ poke();
   const el = $('card'); if (!e){ el.style.display = 'none'; selected = null; return; }
   selected = e;
   const team = e.side === 'o' ? cur.p.team : cur.p.opp, upto = (t >= cur.T * .85) ? pi : pi - 1;
@@ -2275,9 +2289,9 @@ function drawParts(){
 }
 
 // ---------- control ----------
-function load(i){ pi = clamp(i, 0, NP - 1); cur = buildPlay(P[pi]); t = 0; phase = 'play'; holdT = 0; celebrated = -1; showCard(null); const b = $('banner'); b.style.opacity = 0; camTarget = clamp(cur.X0 + cur.d * 8, 22, 78); if (!vertical) camTarget = 50; refresh(); }
+function load(i){ poke(); pi = clamp(i, 0, NP - 1); cur = buildPlay(P[pi]); t = 0; phase = 'play'; holdT = 0; celebrated = -1; showCard(null); const b = $('banner'); b.style.opacity = 0; camTarget = clamp(cur.X0 + cur.d * 8, 22, 78); if (!vertical) camTarget = 50; refresh(); }
 function jumpTo(i){ load(i); camX = camTarget; }
-function setLabel(){ $('bPlay').innerHTML = playing ? '&#9208; Pause' : '&#9654; Play'; }
+function setLabel(){ poke(); $('bPlay').innerHTML = playing ? '&#9208; Pause' : '&#9654; Play'; }
 function holdFor(p){ return (p.td || p.pick6 || p.type === 'fg' && p.good) ? 2100 : (p.key ? 1300 : 450); }
 function tick(dt){
   if (phase === 'play'){
@@ -2289,15 +2303,96 @@ function tick(dt){
     if (holdT >= holdFor(cur.p)){ if (pi < NP - 1){ load(pi + 1); } else { playing = false; setLabel(); } }
   }
 }
+// ---------- weather (looks only) ----------
+const WX0 = G.wx || null;
+function wxCondNow(){ return wxMode === 'auto' ? (WX0 ? WX0.cond : 'clear') : (wxMode === 'windy' ? 'clear' : wxMode); }
+function wxWind(){ if (wxMode === 'windy') return 24; if (wxMode === 'auto') return (WX0 && WX0.wind) || 0; return wxCondNow() === 'rain' ? 12 : 6; }
+function wxOn(){ const c = wxCondNow(); return c === 'rain' || c === 'snow' || (c !== 'dome' && wxWind() >= 14); }
+function wxInit(){
+  wxP = []; wxS = []; const c = wxCondNow(); if (c === 'dome') return;
+  const dens = Math.min(1, (cssW * cssH) / 450000) * (batOn ? 0.55 : 1);
+  const n = c === 'rain' ? Math.round(170 * dens + 30) : c === 'snow' ? Math.round(130 * dens + 25) : 0;
+  for (let i = 0; i < n; i++) wxP.push({x: Math.random() * cssW, y: Math.random() * cssH, v: c === 'rain' ? 9 + Math.random() * 5 : .6 + Math.random() * 1.1, s: c === 'snow' ? 1 + Math.random() * 2.2 : 0, ph: Math.random() * 6.28});
+  const m = wxWind(); const ns = m >= 14 ? Math.round(m / 2.5) : 0;
+  for (let i = 0; i < ns; i++) wxS.push({x: Math.random() * cssW, y: Math.random() * cssH, l: 18 + Math.random() * 40, v: 3 + m / 5 + Math.random() * 2});
+}
+function drawWeather(dt){
+  const c = wxCondNow(); if (c === 'dome' || !wxOn()) return;
+  const k = dt / 16, lean = Math.min(wxWind(), 30) / 30 * 5;
+  cx.save();
+  if (c === 'rain'){
+    cx.fillStyle = 'rgba(12,22,40,.17)'; cx.fillRect(0, 0, cssW, cssH);
+    cx.strokeStyle = 'rgba(200,218,255,.55)'; cx.lineWidth = 1; cx.beginPath();
+    for (const d of wxP){ d.y += d.v * k; d.x += lean * k * .5; if (d.y > cssH){ d.y = -12; d.x = Math.random() * cssW; } if (d.x > cssW) d.x = 0; cx.moveTo(d.x, d.y); cx.lineTo(d.x - lean * .9, d.y - d.v * 1.5); }
+    cx.stroke();
+  } else if (c === 'snow'){
+    cx.fillStyle = 'rgba(235,242,255,.07)'; cx.fillRect(0, 0, cssW, cssH); cx.fillStyle = 'rgba(255,255,255,.9)';
+    for (const d of wxP){ d.y += d.v * k; d.ph += .03 * k; d.x += (Math.sin(d.ph) * .5 + lean * .25) * k; if (d.y > cssH){ d.y = -4; d.x = Math.random() * cssW; } if (d.x > cssW) d.x = 0; if (d.x < 0) d.x = cssW; cx.beginPath(); cx.arc(d.x, d.y, d.s, 0, 6.28); cx.fill(); }
+  }
+  if (wxS.length){
+    cx.strokeStyle = 'rgba(255,255,255,.16)'; cx.lineWidth = 1; cx.beginPath();
+    for (const s of wxS){ s.x += s.v * k; if (s.x - s.l > cssW){ s.x = -4; s.y = Math.random() * cssH; } cx.moveTo(s.x - s.l, s.y); cx.lineTo(s.x, s.y); }
+    cx.stroke();
+  }
+  cx.restore();
+}
+function wxBadge(){
+  const el = $('wxline'), bits = [];
+  if (G.real) bits.push('<b style="color:#f5c518">REAL GAME</b> ' + G.real.date);
+  if (wxMode === 'auto'){
+    if (WX0 && WX0.known){
+      const ic = {rain: '&#127783;', snow: '&#10052;&#65039;', dome: '&#127967;', clear: '&#9728;&#65039;'}[WX0.cond] || '';
+      if (WX0.cond === 'dome') bits.push(ic + ' Indoors');
+      else {
+        let s = ic + ' ' + (WX0.sky ? WX0.sky.replace(/[<>&]/g, '') : (WX0.cond === 'clear' ? 'Outdoors' : WX0.cond));
+        if (WX0.temp !== null && WX0.temp !== undefined) s += ' &middot; ' + WX0.temp + '&deg;F';
+        if (WX0.wind) s += ' &middot; wind ' + (WX0.dir || '') + ' ' + WX0.wind + ' mph' + (WX0.bearing !== null && WX0.bearing !== undefined ? ' <span id="wxarrow" style="transform:rotate(' + (WX0.bearing - 90) + 'deg)" title="blowing toward this direction (north is up)">&#10148;</span>' : '');
+        bits.push(s);
+      }
+    }
+  } else bits.push('Weather: ' + wxMode + ' (just for looks, it does not change the game)');
+  el.innerHTML = bits.join(' &middot; '); el.style.display = bits.length ? 'flex' : 'none';
+}
+$('wxsel').onchange = e => { wxMode = e.target.value; wxInit(); wxBadge(); poke(); };
+if (WX0 && WX0.known) wxBadge(); else if (G.real) wxBadge();
+
+// ---------- battery saver, off-screen pause ----------
+try { batOn = window.matchMedia('(pointer:coarse)').matches; } catch (e) {}
+$('bat').checked = batOn;
+$('bat').onchange = e => { batOn = e.target.checked; resize(); camX = camTarget; poke(); };
+try { new IntersectionObserver(es => { visible = es[0].isIntersecting; if (visible){ last = null; poke(); } }, {threshold: 0.02}).observe($('fieldbox')); } catch (e) {}
+
+// ---------- phone controls: swipe and expand ----------
+let tx0 = 0, ty0 = 0, tt0 = 0;
+cv.addEventListener('touchstart', e => { const q = e.changedTouches[0]; tx0 = q.clientX; ty0 = q.clientY; tt0 = performance.now(); }, {passive: true});
+cv.addEventListener('touchend', e => { const q = e.changedTouches[0], dx = q.clientX - tx0, dy = q.clientY - ty0; if (Math.abs(dx) > 45 && Math.abs(dx) > 1.6 * Math.abs(dy) && performance.now() - tt0 < 700){ swiped = performance.now(); jumpTo(dx < 0 ? pi + 1 : pi - 1); } }, {passive: true});
+let fsSaved = '';
+function setExpand(on){
+  let fe = null; try { fe = window.frameElement; } catch (e) {}
+  if (!fe) return;
+  if (on){ fsSaved = fe.getAttribute('style') || ''; fe.style.cssText = fsSaved + ';position:fixed;top:0;left:0;width:100vw;height:100vh;height:100dvh;z-index:999999;background:#0b1220;border:0;overflow:auto'; fsOn = true; $('wrap').classList.add('fs'); document.documentElement.classList.add('fsmode'); $('bFs').innerHTML = '&#10006; Close'; }
+  else { fsOn = false; fe.style.cssText = fsSaved; $('wrap').classList.remove('fs'); document.documentElement.classList.remove('fsmode'); $('bFs').innerHTML = '&#9974; Expand'; lastH = 0; }
+  setTimeout(() => { resize(); camX = camTarget; poke(); if (!fsOn) fit(); }, 150);
+}
+{ let ok = false; try { ok = !!window.frameElement; } catch (e) {} if (!ok) $('bFs').style.display = 'none'; }
+$('bFs').onclick = () => setExpand(!fsOn);
+document.addEventListener('keydown', e => { if (e.code === 'Escape' && fsOn) setExpand(false); });
+
 function loop(now){
-  if (last === null) last = now; const raw = Math.min(now - last, 100); pdt = raw; last = now;
+  if (!visible || document.hidden){ last = null; setTimeout(() => requestAnimationFrame(loop), 300); return; }     // off-screen or hidden tab: sleep
+  if (batOn && lastDraw && now - lastDraw < 30){ requestAnimationFrame(loop); return; }                              // battery saver: about 30 frames a second
+  if (last === null) last = now; const raw = Math.min(now - last, 100); pdt = raw; last = now; lastDraw = now;
   if (playing) tick(raw * speed);
+  const camBefore = camX;
   if (vertical){ const bp = bpos(cur.ball, t); const target = clamp(Math.abs(bp[0] - cur.X0) > 0 ? (cur.X0 + bp[0]) / 2 : cur.X0, 0, 100); camX += (clamp(target + cur.d * 6, VIEW / 2 - 15, 110 - VIEW / 2 + 15) - camX) * Math.min(1, raw / 220); }
-  drawField(); drawAction(t); drawParts(); drawStrip(t); drawWP();
-  if (!playing && phase === 'hold' && $('banner').style.opacity === '0' && false) {}
+  const busy = playing || dirty > 0 || parts.length > 0 || wxOn() || Math.abs(camX - camBefore) > 0.002;
+  if (!busy){ last = null; lastDraw = 0; setTimeout(() => requestAnimationFrame(loop), 120); return; }               // nothing is moving: stop redrawing
+  if (dirty > 0) dirty--;
+  drawField(); drawAction(t); drawParts(); drawWeather(raw); drawStrip(t); drawWP();
   requestAnimationFrame(loop);
 }
 cv.addEventListener('click', e => {
+  if (performance.now() - swiped < 400) return;
   const r = cv.getBoundingClientRect(), mx = (e.clientX - r.left) * cssW / r.width, my = (e.clientY - r.top) * cssH / r.height; let best = null, bd = 1e9;
   allEnts().forEach(en => { const dd = Math.hypot(en._sx - mx, en._sy - my); if (dd < bd){ bd = dd; best = en; } });
   if (best && bd < Math.max(18, ppy * 2.4)) showCard(best === selected ? null : best); else { showCard(null); playing = !playing; setLabel(); }
@@ -2309,10 +2404,10 @@ $('bDNext').onclick = () => { let i = pi; const dd = P[pi].d; while (i < NP - 1 
 $('bKey').onclick = () => { let i = pi + 1; while (i < NP && !P[i].key) i++; jumpTo(i >= NP ? 0 : i); };
 $('bRep').onclick = () => { const q = playing; jumpTo(pi); playing = true; setLabel(); };
 $('spd').onchange = e => { speed = parseFloat(e.target.value); };
-$('cel').onchange = e => { celebOn = e.target.checked; }; $('rts').onchange = e => { routesOn = e.target.checked; };
+$('cel').onchange = e => { celebOn = e.target.checked; poke(); }; $('rts').onchange = e => { routesOn = e.target.checked; poke(); };
 $('slider').oninput = () => jumpTo(parseInt($('slider').value) - 1);
 document.addEventListener('keydown', e => { if (e.code === 'Space'){ e.preventDefault(); playing = !playing; setLabel(); } else if (e.code === 'ArrowRight') jumpTo(pi + 1); else if (e.code === 'ArrowLeft') jumpTo(pi - 1); });
-let rzT = null; window.addEventListener('resize', () => { clearTimeout(rzT); rzT = setTimeout(() => { resize(); camX = camTarget; }, 120); });
+let rzT = null; window.addEventListener('resize', () => { clearTimeout(rzT); rzT = setTimeout(() => { if (Math.abs(Math.floor($('fieldbox').clientWidth || 600) - lastW) < 2) return; resize(); camX = camTarget; }, 120); });   // only a real width change redraws the field
 resize(); load(0); camX = camTarget; buildList(); refresh(); setLabel(); fit(); requestAnimationFrame(loop);
 setTimeout(fit, 400);
 </script>
@@ -4120,6 +4215,615 @@ def load_odds_history():
         return None
 
 
+# ---- GAME RECAPS (v10) -----------------------------------------------------------------------------
+import html as _html
+import re as _re2
+
+WEEK_NAMES = {19: "Wild Card", 20: "Divisional round", 21: "Conference championships", 22: "Super Bowl"}
+RECAP_PBP_COLS = ["game_id", "qtr", "time", "posteam", "defteam", "play_type", "yards_gained", "desc", "wpa", "home_wp", "home_wp_post", "total_home_score", "total_away_score",
+                  "interception", "fumble_lost", "third_down_converted", "third_down_failed", "first_down", "sack", "penalty", "penalty_yards", "penalty_team", "pass_attempt",
+                  "complete_pass", "rush_attempt", "passing_yards", "rushing_yards", "receiving_yards", "pass_touchdown", "rush_touchdown", "passer_player_id", "passer_player_name",
+                  "rusher_player_id", "rusher_player_name", "receiver_player_id", "receiver_player_name", "play_deleted"]
+
+
+def week_label(w):
+    w = int(w)
+    return WEEK_NAMES.get(w, f"Week {w}")
+
+
+@st.cache_data(ttl=900, show_spinner="Loading play-by-play for the recaps...")
+def load_recap_pbp(season, n_final):
+    try:
+        raw = nfl.load_pbp([int(season)])
+        df = raw.select([c for c in RECAP_PBP_COLS if c in raw.columns]).to_pandas()
+    except Exception:
+        return None
+    for c in ("posteam", "defteam", "penalty_team"):
+        if c in df.columns:
+            df[c] = df[c].replace(FIX)
+    if "play_deleted" in df.columns:
+        df = df[pd.to_numeric(df["play_deleted"], errors="coerce").fillna(0) == 0]
+    return df
+
+
+@st.cache_data(show_spinner=False)
+def recap_names(_pl, n):
+    try:
+        d = _pl[["player_id", "pname"]].dropna().drop_duplicates("player_id", keep="last")
+        return dict(zip(d["player_id"], d["pname"]))
+    except Exception:
+        return {}
+
+
+def _clean_desc(d):
+    d = str(d or "")
+    d = _re2.sub(r"\([^)]*\)", "", d)                  # clock, formation and other parentheses
+    d = _re2.sub(r"\b([A-Z]{2,3})-\d{1,2}-(?=[A-Z]\.)", r"\1 ", d)
+    d = _re2.sub(r"\b\d{1,2}-(?=[A-Z]\.)", "", d)      # jersey numbers
+    d = _re2.sub(r"\s+", " ", d)
+    d = _re2.sub(r"\s+([.,;])", r"\1", d).strip()
+    return d if len(d) <= 150 else d[:147].rstrip() + "..."
+
+
+def _n(x):
+    try:
+        v = float(x)
+        return 0.0 if math.isnan(v) else v
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _team_stats(pg, t):
+    mine = pg[pg["posteam"] == t]
+    o = mine[mine["play_type"].isin(["pass", "run"])]
+    ru, pa = o[o["play_type"] == "run"], o[o["play_type"] == "pass"]
+    ry, py = _n(ru["yards_gained"].sum()), _n(pa["yards_gained"].sum())
+    pen = pg[(pg["penalty"] == 1) & (pg["penalty_team"] == t)] if "penalty_team" in pg.columns else pg.iloc[0:0]
+    return {"yards": ry + py, "rush": ry, "pass": py, "plays": int(len(o)), "giveaways": int(_n(o["interception"].sum()) + _n(o["fumble_lost"].sum())),
+            "third": (int(_n(mine["third_down_converted"].sum())), int(_n(mine["third_down_converted"].sum()) + _n(mine["third_down_failed"].sum()))),
+            "sacks": int(_n(o["sack"].sum())), "first": int(_n(mine["first_down"].sum())), "pen": (int(len(pen)), int(_n(pen["penalty_yards"].sum())))}
+
+
+def _stars_pbp(pg, names, teams):
+    sc = {}
+
+    def add(pid, pname, team, pts, bit):
+        d = sc.setdefault(pid, {"name": names.get(pid) or pname or "?", "team": team, "s": 0.0, "bits": {}})
+        d["s"] += pts
+        d["bits"].update(bit)
+    pa = pg[pg["play_type"] == "pass"]
+    for pid, g in pa.groupby("passer_player_id"):
+        att, comp, yds = _n(g["pass_attempt"].sum()), _n(g["complete_pass"].sum()), _n(g["passing_yards"].sum())
+        td, it = _n(g["pass_touchdown"].sum()), _n(g["interception"].sum())
+        add(pid, g["passer_player_name"].iloc[0], g["posteam"].iloc[0], yds / 25.0 + 4 * td - 2 * it,
+            {"pass": f"{int(comp)}/{int(att)}, {int(yds)} pass yds" + (f", {int(td)} TD" if td else "") + (f", {int(it)} INT" if it else "")})
+    ru = pg[pg["play_type"] == "run"]
+    for pid, g in ru.groupby("rusher_player_id"):
+        car, yds, td = _n(g["rush_attempt"].sum()), _n(g["rushing_yards"].sum()), _n(g["rush_touchdown"].sum())
+        add(pid, g["rusher_player_name"].iloc[0], g["posteam"].iloc[0], yds / 10.0 + 6 * td,
+            {"rush": f"{int(car)} car, {int(yds)} rush yds" + (f", {int(td)} TD" if td else "")})
+    rc = pa[pa["complete_pass"] == 1]
+    for pid, g in rc.groupby("receiver_player_id"):
+        yds, td = _n(g["receiving_yards"].sum()), _n(g["pass_touchdown"].sum())
+        add(pid, g["receiver_player_name"].iloc[0], g["posteam"].iloc[0], yds / 10.0 + 6 * td + 0.5 * len(g),
+            {"rec": f"{len(g)} rec, {int(yds)} yds" + (f", {int(td)} TD" if td else "")})
+    top = sorted(sc.values(), key=lambda d: -d["s"])[:3]
+    return [{"name": d["name"], "team": d["team"], "line": " | ".join(d["bits"][k] for k in ("pass", "rush", "rec") if k in d["bits"])} for d in top if d["team"] in teams]
+
+
+def build_recap(g, pbp):
+    """Everything about one finished game. g: schedule row as a dict. pbp: that game's plays (or None while they have not posted yet)."""
+    home, away = g["home_team"], g["away_team"]
+    hs, as_ = int(g["home_score"]), int(g["away_score"])
+    rc = {"home": home, "away": away, "hs": hs, "as": as_, "week": int(g["week"]), "season": int(g["season"]), "date": str(g.get("gameday") or "")[:10],
+          "ot": bool(_n(g.get("overtime"))), "has_pbp": False, "winner": home if hs > as_ else (away if as_ > hs else None)}
+    # the market's view before the game
+    mp = devig(g.get("home_moneyline"), g.get("away_moneyline"))
+    sp, tot = _num(g.get("spread_line")), _num(g.get("total_line"))
+    rc["mkt_p_home"], rc["spread"], rc["total"] = mp, sp, tot
+    rc["upset"] = bool(rc["winner"] and mp is not None and ((rc["winner"] == home and mp < 0.35) or (rc["winner"] == away and mp > 0.65)))
+    rc["weather"] = ""
+    roof, temp, wind = str(g.get("roof") or ""), _num(g.get("temp")), _num(g.get("wind"))
+    if roof in ("outdoors", "open", "") and ((temp is not None and temp <= 32) or (wind is not None and wind >= 15)):
+        rc["weather"] = " and ".join(([f"{temp:.0f} degrees"] if temp is not None and temp <= 32 else []) + ([f"{wind:.0f} mph wind"] if wind is not None and wind >= 15 else []))
+    if pbp is None or pbp.empty or not pbp["total_home_score"].notna().any():
+        return rc
+    pg = pbp.reset_index(drop=True)
+    rc["has_pbp"] = True
+    # points by quarter
+    q = pg.dropna(subset=["qtr"]).groupby("qtr")[["total_home_score", "total_away_score"]].max().cummax()
+    prev_h = prev_a = 0.0
+    qs = []
+    for qn, r in q.iterrows():
+        h, a = _n(r["total_home_score"]), _n(r["total_away_score"])
+        qs.append({"q": "OT" if qn >= 5 else f"Q{int(qn)}", "h": int(h - prev_h), "a": int(a - prev_a)})
+        prev_h, prev_a = h, a
+    rc["quarters"] = qs
+    # how the lead moved
+    sc = pg[["total_home_score", "total_away_score"]].ffill().fillna(0)
+    diff = (sc["total_home_score"] - sc["total_away_score"]).to_numpy()
+    sgn = 1 if hs > as_ else (-1 if as_ > hs else 0)
+    rc["lead_changes"] = 0
+    nz = np.sign(diff[diff != 0])
+    if len(nz) > 1:
+        rc["lead_changes"] = int((nz[1:] != nz[:-1]).sum())
+    if sgn:
+        w = diff * sgn
+        rc["max_deficit"] = int(max(0, -w.min()))
+        rc["max_lead"] = int(max(0, w.max()))
+        rc["never_trailed"] = bool(w.min() >= 0)
+        q3 = pg[pg["qtr"] <= 3]
+        rc["trailed_after_q3"] = bool(len(q3) and diff[q3.index[-1]] * sgn < 0)
+    # win probability line (home team's chance), sampled
+    wp = pg["home_wp"].dropna()
+    if len(wp) > 5:
+        idx = np.linspace(0, len(wp) - 1, min(160, len(wp))).astype(int)
+        rc["wp"] = [float(v) for v in wp.to_numpy()[idx]]
+        rc["wp_end"] = 1.0 if hs > as_ else (0.0 if as_ > hs else 0.5)
+        qtr_at = pg.loc[wp.index, "qtr"].to_numpy()
+        marks = [int(np.searchsorted(idx, np.where(qtr_at >= k)[0][0])) / max(len(idx) - 1, 1) for k in (2, 3, 4) if (qtr_at >= k).any()]
+        rc["wp_marks"] = marks
+    # biggest swings
+    x = pg.dropna(subset=["home_wp", "home_wp_post"]).copy()
+    x["sw"] = x["home_wp_post"] - x["home_wp"]
+    x = x[x["desc"].notna()]
+    sw = []
+    for _, r in x.reindex(x["sw"].abs().sort_values(ascending=False).index).head(3).iterrows():
+        _t = str(r.get("time") or "0:00")
+        try:
+            _secs = int(_t.split(":")[0]) * 60 + int(_t.split(":")[1])
+        except Exception:
+            _secs = 0
+        sw.append({"qn": _n(r["qtr"]), "secs": _secs, "q": "OT" if _n(r["qtr"]) >= 5 else f"Q{int(_n(r['qtr']))}", "t": _t, "team": home if r["sw"] > 0 else away, "pts": abs(float(r["sw"])) * 100, "text": _clean_desc(r["desc"])})
+    rc["swings"] = sorted(sw, key=lambda s: (s["qn"], -s["secs"]))
+    rc["stats"] = {home: _team_stats(pg, home), away: _team_stats(pg, away)}
+    return rc
+
+
+def _pick_variant(rc, options):
+    return options[(rc["season"] * 31 + rc["week"] * 7 + sum(map(ord, rc["home"] + rc["away"]))) % len(options)]
+
+
+def recap_lines(rc):
+    """Short written recap, built only from facts in the data."""
+    w, home, away = rc["winner"], rc["home"], rc["away"]
+    hs, as_ = rc["hs"], rc["as"]
+    out = []
+    if w is None:
+        out.append(f"{away} and {home} finished tied {as_}-{hs}.")
+    else:
+        lo = away if w == home else home
+        ws, ls = max(hs, as_), min(hs, as_)
+        m = ws - ls
+        verb = _pick_variant(rc, ["beat", "topped", "got past", "defeated"]) if m > 3 else _pick_variant(rc, ["edged", "outlasted", "held off", "survived against"])
+        s = f"{w} {verb} {lo} {ws}-{ls}"
+        s += " in overtime." if rc["ot"] else "."
+        out.append(s)
+        tone = []
+        if m <= 3:
+            tone.append("a one-possession nail-biter")
+        elif m >= 21:
+            tone.append("a blowout")
+        elif m >= 14:
+            tone.append("a comfortable win")
+        total = hs + as_
+        if total >= 55:
+            tone.append("a shootout with " + str(total) + " combined points")
+        elif total <= 30:
+            tone.append("a defensive grind with only " + str(total) + " combined points")
+        if tone:
+            out.append("It was " + " and ".join(tone) + ".")
+        if rc.get("has_pbp"):
+            if rc.get("never_trailed") and rc.get("max_lead", 0) >= 7:
+                out.append(f"{w} never trailed" + (f" and led by as many as {rc['max_lead']}." if rc["max_lead"] >= 10 else "."))
+            elif rc.get("max_deficit", 0) >= 7:
+                out.append(f"{w} came back from {rc['max_deficit']} down" + (" and trailed going into the fourth quarter." if rc.get("trailed_after_q3") else "."))
+            if rc.get("lead_changes", 0) >= 3:
+                out.append(f"The lead changed hands {rc['lead_changes']} times.")
+            if rc.get("swings"):
+                b = max(rc["swings"], key=lambda s: s["pts"])
+                out.append(f"The biggest swing came in {b['q']} ({b['t']} left), worth {b['pts']:.0f} points of win probability for {b['team']}.")
+            st_ = rc.get("stats", {})
+            if st_:
+                a_, h_ = st_[away], st_[home]
+                bits = []
+                if abs(a_["giveaways"] - h_["giveaways"]) >= 2:
+                    bits.append(f"{away if a_['giveaways'] < h_['giveaways'] else home} won the turnover battle ({min(a_['giveaways'], h_['giveaways'])} giveaway{'s' if min(a_['giveaways'], h_['giveaways']) != 1 else ''} to {max(a_['giveaways'], h_['giveaways'])})")
+                if abs(a_["yards"] - h_["yards"]) >= 75:
+                    big = away if a_["yards"] > h_["yards"] else home
+                    bits.append(f"{big} outgained its opponent {max(a_['yards'], h_['yards']):.0f} yards to {min(a_['yards'], h_['yards']):.0f}")
+                if bits:
+                    t_ = "; ".join(bits)
+                    out.append(t_[0].upper() + t_[1:] + ".")
+        if rc["weather"]:
+            out.append(f"The game was played in {rc['weather']}.")
+    if rc["upset"]:
+        pw = (rc["mkt_p_home"] if w == home else 1 - rc["mkt_p_home"]) * 100
+        out.append(f"An upset: before kickoff the betting market gave {w} only about {pw:.0f}% to win.")
+    return out
+
+
+def line_result(rc):
+    """How the final score compared with the posted line and total."""
+    bits = []
+    hs, as_ = rc["hs"], rc["as"]
+    if rc["spread"] is not None:
+        fav = rc["home"] if rc["spread"] > 0 else rc["away"]
+        if abs(rc["spread"]) < 0.01:
+            bits.append("Pick'em line")
+        else:
+            cover = (hs - as_) - rc["spread"]
+            bits.append(f"Line {fav} -{abs(rc['spread']):g}: " + ("push" if cover == 0 else f"{rc['home'] if cover > 0 else rc['away']} covered"))
+    if rc["total"] is not None:
+        t = hs + as_
+        bits.append(f"Total {rc['total']:g}: " + ("push" if t == rc["total"] else ("over" if t > rc["total"] else "under")) + f" ({t})")
+    return " | ".join(bits)
+
+
+def your_results(rc, preds, pick_rows, bets_rows):
+    """Lines about the model's saved pick, your Pick'em pick and your bets for this game."""
+    out = []
+    home, away, w = rc["home"], rc["away"], rc["winner"]
+    if len(preds):
+        p = preds[(preds["season"] == rc["season"]) & (preds["week"] == rc["week"]) & (preds["home"] == home) & (preds["away"] == away) & (~preds["late"])]
+        if len(p):
+            r = p.iloc[-1]
+            pick = home if r["p_home"] >= 0.5 else away
+            conf = max(r["p_home"], 1 - r["p_home"]) * 100
+            line = f"Model's saved pick: {pick} ({conf:.0f}%)"
+            if w:
+                line += " - " + ("right" if pick == w else "wrong")
+            if pd.notna(r["sim_margin"]):
+                sm_ = float(r["sim_margin"])
+                fin_ = rc["hs"] - rc["as"]
+                line += f". It had {home if sm_ >= 0 else away} winning by {abs(sm_):.1f}; the final margin was " + (f"{w} by {abs(fin_)}." if fin_ else "a tie.")
+            out.append(line)
+        else:
+            out.append("No pre-game model pick was saved for this game.")
+    if pick_rows is not None and len(pick_rows):
+        for _, r in pick_rows.iterrows():
+            out.append(f"Your Pick'em pick: {r['pick']}" + ((" - right" if r["pick"] == w else " - wrong") if w else ""))
+    if bets_rows is not None and len(bets_rows):
+        for _, r in bets_rows.iterrows():
+            stt = str(r["status"])
+            res = {"won": f"won ${float(r['pnl']):+.2f}", "lost": f"lost ${abs(float(r['pnl'])):.2f}", "push": "push", "void": "void", "open": "waiting to be graded"}.get(stt, stt)
+            out.append(f"Your bet: {r['desc']} ({float(r['odds']):+.0f}, ${float(r['stake']):.2f}) - {res}")
+    return out
+
+
+RECAP_CSS = """<style>
+.rc-q{width:100%;border-collapse:collapse;margin:.5rem 0 .2rem;font-size:.82rem;border:none !important;color:inherit}
+.rc-q tr,.rc-q th,.rc-q td{background:transparent !important;border:none !important;border-bottom:1px solid rgba(255,255,255,.10) !important;color:inherit !important;padding:.2rem .4rem;text-align:center}
+.rc-q td:first-child,.rc-q th:first-child{text-align:left;font-weight:700}
+.rc-q td:last-child,.rc-q th:last-child{font-weight:800}
+.rc-h{font-size:.74rem;letter-spacing:.05em;text-transform:uppercase;opacity:.7;margin:.9rem 0 .3rem}
+.rc-p{font-size:.95rem;line-height:1.5;margin:.2rem 0}
+.rc-st{display:grid;grid-template-columns:1fr auto 1fr;gap:.15rem .6rem;align-items:center;font-size:.84rem;margin:.1rem 0}
+.rc-st b{text-align:center;opacity:.75;font-weight:600;font-size:.78rem}
+.rc-st span:first-child{text-align:right}
+.rc-sw{font-size:.84rem;margin:.35rem 0;padding:.4rem .6rem;border-left:3px solid #64748b;background:rgba(148,163,184,.08);border-radius:4px}
+.rc-sw small{display:block;opacity:.7}
+.rc-score{font-size:2.4rem;font-weight:800;line-height:1}
+.rc-dim{opacity:.55}
+@media (max-width:640px){.rc-score{font-size:2rem}}
+</style>"""
+
+
+def _wp_svg(rc):
+    wp = rc.get("wp")
+    if not wp:
+        return ""
+    W, H = 300, 90
+    ch, ca = card_color(rc["home"]), card_color(rc["away"])
+    pts = wp + [rc["wp_end"]]
+    n = len(pts) - 1
+    xy = [(i / max(n, 1) * W, H - v * H) for i, v in enumerate(pts)]
+    line = " ".join(f"{x:.1f},{y:.1f}" for x, y in xy)
+    area_h = f"M0,{H / 2} " + " ".join(f"L{x:.1f},{min(y, H / 2):.1f}" for x, y in xy) + f" L{W},{H / 2} Z"
+    area_a = f"M0,{H / 2} " + " ".join(f"L{x:.1f},{max(y, H / 2):.1f}" for x, y in xy) + f" L{W},{H / 2} Z"
+    marks = "".join(f'<line x1="{m * W:.1f}" y1="0" x2="{m * W:.1f}" y2="{H}" stroke="#94a3b8" stroke-opacity=".25" stroke-dasharray="2 3"/>' for m in rc.get("wp_marks", []))
+    return (f'<svg viewBox="0 0 {W} {H}" width="100%" preserveAspectRatio="none" style="height:90px;display:block;border-radius:6px;background:rgba(15,23,42,.55)">'
+            f'<path d="{area_h}" fill="{ch}" fill-opacity=".45"/><path d="{area_a}" fill="{ca}" fill-opacity=".45"/>{marks}'
+            f'<line x1="0" y1="{H / 2}" x2="{W}" y2="{H / 2}" stroke="#94a3b8" stroke-opacity=".5" stroke-dasharray="3 3"/>'
+            f'<polyline points="{line}" fill="none" stroke="#f8fafc" stroke-width="1.6" stroke-linejoin="round"/></svg>'
+            f'<div style="display:flex;justify-content:space-between;font-size:.72rem;opacity:.75;margin-top:.15rem"><span>{rc["home"]} win chance (top)</span><span>{rc["away"]} (bottom)</span></div>')
+
+
+def recap_html(rc, stars, lines, results):
+    esc = _html.escape
+    home, away, hs, as_ = rc["home"], rc["away"], rc["hs"], rc["as"]
+    ca, ch = card_color(away), card_color(home)
+    wa, wh = ("", "rc-dim") if as_ > hs else (("rc-dim", "") if hs > as_ else ("", ""))
+    tag = ("Final / OT" if rc["ot"] else "Final")
+    out = [f'<div class="g7card g7hero" style="background:linear-gradient(100deg,{ca}d9 0%,#0f172a 46%,#0f172a 54%,{ch}d9 100%)">'
+           f'<div class="g7top"><span>{esc(tag)} · {esc(week_label(rc["week"]))}</span><span>{esc(rc["date"])}</span></div>'
+           f'<div class="g7row"><div class="g7team {wa}">{esc(away)}<div class="rc-score">{as_}</div></div><div class="g7at">@</div><div class="g7team r {wh}">{esc(home)}<div class="rc-score">{hs}</div></div></div>']
+    if rc.get("quarters"):
+        hd = "".join(f"<th>{esc(q['q'])}</th>" for q in rc["quarters"])
+        out.append(f'<table class="rc-q"><tr><th></th>{hd}<th>T</th></tr><tr><td>{esc(away)}</td>' + "".join(f"<td>{q['a']}</td>" for q in rc["quarters"]) + f"<td>{as_}</td></tr>"
+                   f'<tr><td>{esc(home)}</td>' + "".join(f"<td>{q['h']}</td>" for q in rc["quarters"]) + f"<td>{hs}</td></tr></table>")
+    lr = line_result(rc)
+    if lr:
+        out.append(f'<div class="g7sub">{esc(lr)}</div>')
+    out.append("</div>")
+    out.append('<div class="rc-h">The story</div>' + "".join(f'<p class="rc-p">{esc(s)}</p>' for s in lines))
+    if not rc["has_pbp"]:
+        out.append('<p class="rc-p rc-dim">Play-by-play for this game has not been published yet (it usually posts the next morning). Win probability, swing plays, team stats and top performers will fill in then.</p>')
+    else:
+        svg = _wp_svg(rc)
+        if svg:
+            out.append('<div class="rc-h">How the win chance moved</div>' + svg)
+        st_ = rc["stats"]
+        rows = []
+        for lab, k, fmt in (("Total yards", "yards", lambda v: f"{v:.0f}"), ("Rushing yards", "rush", lambda v: f"{v:.0f}"), ("Passing yards (net)", "pass", lambda v: f"{v:.0f}"),
+                            ("First downs", "first", lambda v: f"{v}"), ("Third downs", "third", lambda v: f"{v[0]}/{v[1]}"), ("Giveaways", "giveaways", lambda v: f"{v}"),
+                            ("Sacks taken", "sacks", lambda v: f"{v}"), ("Penalties", "pen", lambda v: f"{v[0]}-{v[1]}")):
+            rows.append(f'<div class="rc-st"><span>{fmt(st_[away][k])}</span><b>{lab}</b><span style="text-align:left">{fmt(st_[home][k])}</span></div>')
+        out.append(f'<div class="rc-h">Team stats · {esc(away)} left, {esc(home)} right</div>' + "".join(rows))
+        if rc.get("swings"):
+            out.append('<div class="rc-h">Biggest swings</div>' + "".join(
+                f'<div class="rc-sw" style="border-left-color:{card_color(s["team"])}"><b>{esc(s["q"])} {esc(s["t"])}</b> · +{s["pts"]:.0f}% win chance for {esc(s["team"])}<small>{esc(s["text"])}</small></div>' for s in rc["swings"]))
+        if stars:
+            meds = ["#facc15", "#cbd5e1", "#f59e0b"]
+            out.append('<div class="rc-h">Players of the game</div><div class="g7grid">' + "".join(
+                f'<div class="g7card" style="background:linear-gradient(120deg,{card_color(s["team"])}d9 0%,#0f172a 75%)"><div class="g7top"><span style="color:{meds[i]}">&#9733; STAR {i + 1}</span><span>{esc(s["team"])}</span></div>'
+                f'<div class="g7row"><div class="g7team" style="font-size:1.25rem">{esc(str(s["name"]))}</div></div><div class="g7sub">{esc(s["line"])}</div></div>' for i, s in enumerate(stars)) + "</div>")
+    if results:
+        out.append('<div class="rc-h">Your results</div>' + "".join(f'<p class="rc-p">{esc(s)}</p>' for s in results))
+    return "".join(out)
+
+
+# ---- REAL-GAME REPLAY (v12) ------------------------------------------------------------------------
+REPLAY_EXTRA_COLS = ["down", "ydstogo", "yardline_100", "goal_to_go", "air_yards", "kick_distance", "field_goal_result", "extra_point_result", "two_point_attempt",
+                     "two_point_conv_result", "qb_kneel", "qb_spike", "fumbled_1_player_id", "fumbled_1_player_name", "fumble", "drive", "touchdown", "weather", "roof",
+                     "return_touchdown", "sack"]
+for _c in REPLAY_EXTRA_COLS:
+    if _c not in RECAP_PBP_COLS:
+        RECAP_PBP_COLS.append(_c)
+
+_COMPASS = {"N": 0, "NNE": 22.5, "NE": 45, "ENE": 67.5, "E": 90, "ESE": 112.5, "SE": 135, "SSE": 157.5, "S": 180, "SSW": 202.5, "SW": 225, "WSW": 247.5, "W": 270, "WNW": 292.5, "NW": 315, "NNW": 337.5}
+
+
+def parse_weather(txt, roof=None, temp=None, wind=None):
+    """Turns the game's weather text (e.g. 'Rain Temp: 49° F, Humidity: 54%, Wind: NW 11 mph') into what the animation needs."""
+    s = str(txt or "")
+    low = s.lower()
+    out = {"cond": "clear", "temp": None, "wind": None, "dir": None, "bearing": None, "sky": "", "known": False}
+    roof = str(roof or "").lower()
+    if roof in ("dome", "closed") or "controlled climate" in low:
+        out.update(cond="dome", known=True, sky="Indoors")
+    elif any(k in low for k in ("snow", "flurr", "sleet", "wintry")):
+        out.update(cond="snow", known=True)
+    elif any(k in low for k in ("rain", "shower", "drizzle", "storm", "thunder")):
+        out.update(cond="rain", known=True)
+    m = _re2.search(r"temp:\s*(-?\d+)", low)
+    t = float(m.group(1)) if m else temp
+    m = _re2.search(r"wind:\s*([a-z]{1,3})\s*(\d+)\s*mph", low)
+    if m:
+        out["dir"], w = m.group(1).upper(), float(m.group(2))
+    else:
+        w = wind
+    out["temp"] = None if t is None or (isinstance(t, float) and math.isnan(t)) else int(round(t))
+    out["wind"] = None if w is None or (isinstance(w, float) and math.isnan(w)) else int(round(w))
+    if out["dir"] in _COMPASS:
+        out["bearing"] = (_COMPASS[out["dir"]] + 180.0) % 360.0       # the way the wind is blowing toward
+    sky = _re2.split(r"\s+Temp:", s)[0].strip() if "Temp:" in s else s.strip()
+    if sky and out["cond"] != "dome":
+        out["sky"] = sky[:28]
+    out["known"] = bool(out["known"] or out["temp"] is not None or out["wind"] is not None or out["sky"])
+    return out
+
+
+@st.cache_data(show_spinner=False)
+def recap_pos(_pl, n):
+    try:
+        d = _pl[["player_id", "position"]].dropna().drop_duplicates("player_id", keep="last")
+        return dict(zip(d["player_id"], d["position"]))
+    except Exception:
+        return {}
+
+
+def _secs(t):
+    try:
+        mm, ss = str(t).split(":")[:2]
+        return int(mm) * 60 + int(ss)
+    except Exception:
+        return 0
+
+
+def real_cast(o, names, abbr, posmap):
+    """Who threw, carried and caught in this game for one team, ordered by how much they were used."""
+    def nm(pid):
+        for v in (names.get(pid), abbr.get(pid)):
+            if isinstance(v, str) and v:
+                return v
+        return None
+    def pos(pid, default):
+        p = posmap.get(pid)
+        return p if p in ("QB", "RB", "FB", "WR", "TE") else default
+    passes = o[o["play_type"] == "pass"]
+    qbs = [nm(i) for i in passes.groupby("passer_player_id").size().sort_values(ascending=False).index if nm(i)]
+    runs = o[o["play_type"] == "run"]
+    rush_ids = [i for i in runs.groupby("rusher_player_id").size().sort_values(ascending=False).index]
+    rec_ids = [i for i in passes[passes["receiver_player_id"].notna()].groupby("receiver_player_id").size().sort_values(ascending=False).index]
+    pmap, rb, wr, te = {}, [], [], []
+    for q in qbs:
+        pmap[q] = "QB"
+    for i in rush_ids:
+        n = nm(i)
+        if not n or n in pmap:
+            continue
+        p = pos(i, "RB")
+        pmap[n] = p
+        if p in ("RB", "FB"):
+            rb.append(n)
+    for i in rec_ids:
+        n = nm(i)
+        if not n or n in pmap and pmap[n] == "QB":
+            continue
+        p = pos(i, "WR")
+        pmap.setdefault(n, p)
+        p = pmap[n]
+        (rb if p in ("RB", "FB") else te if p == "TE" else wr).append(n) if n not in rb + wr + te else None
+    rb, wr, te = list(dict.fromkeys(rb)), list(dict.fromkeys(wr)), list(dict.fromkeys(te))
+    qb = qbs[0] if qbs else "QB"
+    return {"qb": qb, "qbs": qbs or [qb], "order": {"RB": rb, "WR": wr, "TE": te}, "targets": [(n, p, 1.0) for n, p in pmap.items() if p != "QB"],
+            "runners": [(n, p, 1.0) for n, p in pmap.items() if p in ("RB", "FB")] + [(qb, "QB", 1.0)]}
+
+
+def real_plays(g, pbp, names, posmap):
+    """Turns one real game's play-by-play into the same play list the simulator produces, so the field can animate it."""
+    home, away = g["home_team"], g["away_team"]
+    pg = pbp.reset_index(drop=True)
+    pg["_H"] = pg["total_home_score"].ffill().fillna(0)
+    pg["_A"] = pg["total_away_score"].ffill().fillna(0)
+    pg["_drive"] = pg["drive"].ffill().bfill() if "drive" in pg.columns else 0
+    abbr = {}
+    for idc, nmc in (("passer_player_id", "passer_player_name"), ("rusher_player_id", "rusher_player_name"), ("receiver_player_id", "receiver_player_name"), ("fumbled_1_player_id", "fumbled_1_player_name")):
+        if idc in pg.columns and nmc in pg.columns:
+            for a, b in pg[[idc, nmc]].dropna().drop_duplicates().itertuples(index=False):
+                abbr[a] = b
+    def nm(pid, fb=None):
+        for v in (names.get(pid), abbr.get(pid), fb):
+            if isinstance(v, str) and v:
+                return v
+        return None
+    out, dmap = [], {}
+    wp = []
+    last_h, last_a = 0, 0
+    for i, r in pg.iterrows():
+        pt = r.get("play_type")
+        two = _n(r.get("two_point_attempt")) == 1
+        if pt not in ("pass", "run", "punt", "field_goal", "extra_point", "qb_kneel", "qb_spike") and not two:
+            continue
+        team = r.get("posteam")
+        if team not in (home, away) or pd.isna(r.get("yardline_100")) and pt not in ("extra_point",):
+            continue
+        opp = away if team == home else home
+        los = 100.0 - _n(r.get("yardline_100")) if pt != "extra_point" else 85.0
+        down, togo = int(_n(r.get("down"))), int(_n(r.get("ydstogo")))
+        yds = int(_n(r.get("yards_gained")))
+        h0 = int(pg["_H"].iloc[i - 1]) if i > 0 else 0
+        a0 = int(pg["_A"].iloc[i - 1]) if i > 0 else 0
+        h1, a1 = int(r["_H"]), int(r["_A"])
+        q = {"team": team, "opp": opp, "down": down, "togo": togo, "los": los, "to": los, "yds": yds, "who": None, "tgt": None, "air": 0, "first": bool(_n(r.get("first_down"))), "td": False,
+             "good": False, "text": "", "hs0": h0, "as0": a0, "hs": h1, "as": a1, "dist": 0}
+        qb = nm(r.get("passer_player_id"), r.get("passer_player_name"))
+        who_r = nm(r.get("rusher_player_id"), r.get("rusher_player_name"))
+        tgt = nm(r.get("receiver_player_id"), r.get("receiver_player_name"))
+        td_off = _n(r.get("touchdown")) == 1 and (_n(r.get("pass_touchdown")) == 1 or _n(r.get("rush_touchdown")) == 1)
+        ret_td = _n(r.get("return_touchdown")) == 1
+        at = f"{_ord(down)} & {'Goal' if _n(r.get('goal_to_go')) else togo} at {yl(los)}" if down else ""
+        if two:
+            good = str(r.get("two_point_conv_result")) == "success"
+            who = who_r if pt == "run" else qb
+            q.update(type="twopt", down=0, togo=2, los=98.0, to=100.0 if good else 98.0, yds=2 if good else 0, who=who, tgt=tgt if pt == "pass" else None, good=good, first=False,
+                     text="Two-point try is GOOD" if good else "Two-point try fails", at="Two-point try")
+        elif pt == "extra_point":
+            good = str(r.get("extra_point_result")) == "good"
+            q.update(type="xp", down=0, togo=0, los=85.0, to=100.0 if good else 85.0, yds=0, good=good, first=False, text="Extra point is good" if good else "Extra point is NO GOOD", at="Extra point")
+        elif pt == "field_goal":
+            dist = int(_n(r.get("kick_distance")) or (_n(r.get("yardline_100")) + 17))
+            good = str(r.get("field_goal_result")) == "made"
+            q.update(type="fg", down=4, togo=0, to=los, yds=0, dist=dist, good=good, first=False, text=f"{dist}-yard field goal is GOOD" if good else f"{dist}-yard field goal is NO GOOD", at=f"4th & {togo} at {yl(los)}")
+        elif pt == "punt":
+            ln = int(_n(r.get("kick_distance")))
+            land = min(los + ln, 100.0)
+            q.update(type="punt", down=4, togo=0, to=land, yds=int(land - los), first=False, text=f"Punt of {int(land - los)} yards" + (" - touchback" if los + ln >= 100 else ""), at=f"4th & {togo} at {yl(los)}")
+        elif pt == "qb_kneel":
+            kn = qb or who_r or "the QB"
+            q.update(type="kneel", yds=-1, to=max(los - 1, 0), who=kn, first=False, text=f"{kn} kneels", at=at)
+        elif pt == "qb_spike":
+            q.update(type="inc", yds=0, who=qb, tgt=None, air=0, first=False, text=f"{qb} spikes the ball to stop the clock", at=at)
+        elif pt == "run":
+            who = who_r or "the RB"
+            if _n(r.get("fumble_lost")) == 1:
+                q.update(type="fum", yds=0, to=los, who=who, first=False, text=f"{who} fumbles - recovered by {opp}", at=at)
+                if ret_td:
+                    q["pick6"], q["text"] = True, q["text"] + " and RETURNED FOR A TOUCHDOWN"
+            elif td_off:
+                q.update(type="run", td=True, to=100.0, who=who, text=f"{who} runs {yds} yard{'s' if yds != 1 else ''} for a TOUCHDOWN", at=at)
+            else:
+                tail = " - FIRST DOWN" if q["first"] else ""
+                q.update(type="run", to=min(max(los + yds, 0), 100), who=who, text=f"{who} rush {'for ' + _yardword(yds) if yds else 'for no gain'}{tail}", at=at)
+        else:  # pass
+            qn = qb or "the QB"
+            if _n(r.get("sack")) == 1:
+                if _n(r.get("fumble_lost")) == 1:
+                    q.update(type="fum", yds=0, to=los, who=qn, first=False, text=f"{qn} is sacked and fumbles - recovered by {opp}", at=at)
+                else:
+                    q.update(type="sack", yds=min(yds, 0), to=max(los + min(yds, 0), 0), who=qn, first=False, text=f"{qn} sacked for a loss of {abs(yds)}" if yds < 0 else f"{qn} sacked for no loss", at=at)
+            elif _n(r.get("interception")) == 1:
+                q.update(type="int", yds=0, to=los, who=qn, tgt=tgt, first=False, text=f"{qn} pass intercepted by {opp}" + (" and RETURNED FOR A TOUCHDOWN" if ret_td else ""), at=at)
+                if ret_td:
+                    q["pick6"] = True
+            elif _n(r.get("complete_pass")) == 1:
+                air = int(max(-5, min(_n(r.get("air_yards")), 60)))
+                tail = " - FIRST DOWN" if q["first"] else ""
+                if td_off:
+                    q.update(type="pass", td=True, to=100.0, who=qn, tgt=tgt or "a receiver", air=min(air, max(yds, 0)), text=f"{qn} pass complete to {tgt or 'a receiver'} for a {yds}-yard TOUCHDOWN", at=at)
+                else:
+                    word = f"for {_yardword(yds)}{tail}"
+                    if _n(r.get("fumble_lost")) == 1:
+                        word += f", then fumbles - lost to {opp}"
+                    q.update(type="pass", to=min(max(los + yds, 0), 100), who=qn, tgt=tgt or "a receiver", air=min(air, max(yds, 0)) if yds >= 0 else air, text=f"{qn} pass complete to {tgt or 'a receiver'} {word}", at=at)
+            else:
+                air = int(max(2, min(_n(r.get("air_yards")) or 8, 45)))
+                q.update(type="inc", yds=0, to=los, who=qn, tgt=tgt, air=air, first=False, text=f"{qn} pass incomplete" + (f", intended for {tgt}" if tgt else ""), at=at)
+        hh = r.get("home_wp")
+        wp.append((None if pd.isna(hh) else float(hh), None if pd.isna(r.get("home_wp_post")) else float(r.get("home_wp_post"))))
+        # drive number, running order, quarter and clock
+        dv = r["_drive"]
+        if dv not in dmap:
+            dmap[dv] = len(dmap)
+        q["d"] = dmap[dv]
+        q["n"] = 1 + sum(1 for p in out if p["d"] == q["d"])
+        qn_ = int(_n(r.get("qtr")) or 1)
+        q["per"] = "OT" if qn_ >= 5 else f"Q{qn_}"
+        q["clock"] = _secs(r.get("time"))
+        q["key"] = bool(q["td"] or q["type"] in ("int", "fum", "fg", "twopt") or q.get("pick6") or (q["type"] in ("run", "pass") and q["yds"] >= 20))
+        q["i"] = len(out)
+        out.append(q)
+    # win chance after each play (the real one), filling gaps from the neighbours
+    base = wp[0][0] if wp and wp[0][0] is not None else 0.5
+    series = [base]
+    for k, (a, b) in enumerate(wp):
+        v = b if b is not None else (wp[k + 1][0] if k + 1 < len(wp) and wp[k + 1][0] is not None else series[-1])
+        series.append(round(float(v), 4))
+    return out, series
+
+
+def build_replay_html(g, pbp, names, posmap, nums=None):
+    """The same field animation, fed with what actually happened."""
+    plays, wp = real_plays(g, pbp, names, posmap)
+    if not plays:
+        return None
+    home, away = g["home_team"], g["away_team"]
+    pg = pbp.reset_index(drop=True)
+    cast = {}
+    abbr_names = names
+    for t in (home, away):
+        o = pg[pg["posteam"] == t]
+        abbr = {}
+        for idc, nmc in (("passer_player_id", "passer_player_name"), ("rusher_player_id", "rusher_player_name"), ("receiver_player_id", "receiver_player_name")):
+            if idc in o.columns and nmc in o.columns:
+                for a, b in o[[idc, nmc]].dropna().drop_duplicates().itertuples(index=False):
+                    abbr[a] = b
+        cast[t] = real_cast(o, abbr_names, abbr, posmap)
+    # the engine's own payload builder does the colours and the per-team rosters
+    payload = field_payload({"home": home, "away": away}, plays, {"cast": cast}, 0.0)
+    for t in (home, away):
+        payload["rost"][t]["qbs"] = cast[t]["qbs"]
+        for n in cast[t]["qbs"]:
+            payload["rost"][t]["pos"][n] = "QB"
+    payload["wp"] = wp
+    wxr = parse_weather(next((w for w in pg["weather"].dropna()), "") if "weather" in pg.columns else "", (pg["roof"].dropna().iloc[0] if "roof" in pg.columns and pg["roof"].notna().any() else g.get("roof")), _num(g.get("temp")), _num(g.get("wind")))
+    payload["wx"] = wxr
+    payload["nums"] = nums or {}
+    payload["real"] = {"date": str(g.get("gameday") or "")[:10], "week": int(g["week"]), "final": [int(g["away_score"]), int(g["home_score"])]}
+    return FIELD_HTML.replace("__DATA__", json.dumps(payload).replace("</", "<\\/"))
+
+
 # =====================================================================
 # APP
 # =====================================================================
@@ -4206,7 +4910,7 @@ with st.container(key="matchbar"):
     mb3, mb4 = st.columns([1, 1])
     neutral = mb3.checkbox("Neutral site")
     run = mb4.button("▶ Simulate game", type="primary", key="run_btn")
-t_game, t_field, t_players, t_bets, t_week, t_pickem, t_season, t_teams, t_setup = st.tabs(["Game", "Field", "Players", "Bets", "Week", "Pick'em", "Season", "Teams", "Setup"])
+t_game, t_field, t_players, t_bets, t_week, t_recap, t_pickem, t_season, t_teams, t_setup = st.tabs(["Game", "Field", "Players", "Bets", "Week", "Recaps", "Pick'em", "Season", "Teams", "Setup"])
 with t_season:
     tab_season, tab_race, tab_riv = st.tabs(["Odds", "Race", "Rivalries"])
 with t_players:
@@ -4798,6 +5502,62 @@ with tab_riv:
         st.dataframe(_dv, hide_index=True, column_config={"Avg margin (first team)": st.column_config.NumberColumn(format="%+.1f"), "Avg total": st.column_config.NumberColumn(format="%.1f"),
                                                         "Decided by 7 or less %": st.column_config.NumberColumn(format="%.0f")})
 
+
+with t_recap:
+    st.markdown(RECAP_CSS, unsafe_allow_html=True)
+    st.caption("A recap for every finished game: the final score by quarter, a short written story, how the win chance moved, team stats, the biggest swing plays, players of the game, and how your picks and bets did. The score appears as soon as the game is final; play-by-play details fill in once they are published, usually the next morning.")
+    _rs_opts = [latest, latest - 1]
+    rc_c1, rc_c2 = st.columns(2)
+    rc_season = rc_c1.selectbox("Season", _rs_opts, key="rc_season")
+    _fin = sched[(sched["season"] == rc_season) & sched["home_score"].notna() & sched["away_score"].notna()]
+    if _fin.empty:
+        st.info("No finished games yet this season.")
+    else:
+        _wk = sorted((int(w) for w in _fin["week"].unique()), reverse=True)
+        rc_week = rc_c2.selectbox("Week", _wk, format_func=week_label, key="rc_week")
+        _games = _fin[_fin["week"] == rc_week].sort_values(["gameday", "home_team"])
+        _pbp = load_recap_pbp(int(rc_season), int(len(_fin)))
+        _names = recap_names(pl, len(pl))
+        _preds = load_preds()
+        _pe = str(st.session_state.get("pe_name", "") or "").strip()
+        _picks = store_read(PICKEM_FILE, tuple(PICKEM_COLS), store_mode()) if _pe else None
+        _bets = load_bets(safe_profile(st.session_state.get("bet_profile", "me")))
+        _only = st.checkbox("Only upsets and close games (decided by 3 or fewer)", key="rc_only")
+        _shown = 0
+        for _g in _games.to_dict("records"):
+            _gp = _pbp[_pbp["game_id"] == _g.get("game_id")] if _pbp is not None and "game_id" in _g else None
+            _rc = build_recap(_g, _gp)
+            if _only and not (_rc["upset"] or abs(_rc["hs"] - _rc["as"]) <= 3):
+                continue
+            _pr = None
+            if _picks is not None and len(_picks):
+                _pr = _picks[(_picks["player"].astype(str) == _pe) & (pd.to_numeric(_picks["season"], errors="coerce") == _rc["season"]) & (pd.to_numeric(_picks["week"], errors="coerce") == _rc["week"])
+                             & (_picks["home"] == _rc["home"]) & (_picks["away"] == _rc["away"])]
+            _br = _bets[(_bets["season"] == _rc["season"]) & (_bets["week"] == _rc["week"]) & (_bets["home"] == _rc["home"]) & (_bets["away"] == _rc["away"])] if len(_bets) else None
+            _stars = _stars_pbp(_gp, _names, {_rc["home"], _rc["away"]}) if _rc["has_pbp"] else []
+            _tag = ("  ⚡ upset" if _rc["upset"] else "") + ("  (OT)" if _rc["ot"] else "")
+            _wid = str(_g.get("game_id"))
+            with st.expander(f"{_rc['away']} {_rc['as']} @ {_rc['home']} {_rc['hs']}  ·  Final{_tag}", expanded=(_shown == 0 or st.session_state.get("rc_watch") == _wid)):
+                if _rc["has_pbp"]:
+                    if st.session_state.get("rc_watch") == _wid:
+                        if st.button("Close the replay", key=f"rc_close_{_wid}"):
+                            st.session_state["rc_watch"] = None
+                            st.rerun()
+                        _rh = build_replay_html(_g, _gp, _names, recap_pos(pl, len(pl)), jersey_numbers(ros_df, (_rc["home"], _rc["away"])))
+                        if _rh:
+                            st.caption("Every play below is a real play from this game: the real down and distance, yards, players, clock and win chance. The player positions are drawn by the simulator's animation, since free data has no tracking.")
+                            show_html(_rh, 1500)
+                        else:
+                            st.info("This game's plays could not be read.")
+                    elif st.button("▶ Watch this game on the field", key=f"rc_watch_{_wid}"):
+                        st.session_state["rc_watch"] = _wid
+                        st.rerun()
+                else:
+                    st.caption("The replay becomes available once the play-by-play is published (usually the next morning).")
+                st.markdown(recap_html(_rc, _stars, recap_lines(_rc), your_results(_rc, _preds, _pr, _br)), unsafe_allow_html=True)
+            _shown += 1
+        if _shown == 0:
+            st.info("No upsets or close games that week.")
 
 with tab_track:
     st.caption("Save a week's slate picks before kickoff, and the tracker grades them against the real results as games finish: how often the simulator picked the winner, how good its percentages were, and its record against the spread and totals.")
