@@ -2740,7 +2740,7 @@ def bt_calibration(df):
     g = d.groupby("bin", observed=True).agg(Games=("won", "size"), Predicted=("fav", "mean"), Actual=("won", "mean")).reset_index()
     g["Predicted"] = (g["Predicted"] * 100).round(1)
     g["Actual"] = (g["Actual"] * 100).round(1)
-    return g.rename(columns={"bin": "Favorite's predicted chance"})
+    return g.rename(columns={"bin": "Favorite predicted chance"})
 
 
 def tune_grid(_sched, scope, version):
@@ -5275,6 +5275,492 @@ def share_text(rc, lines, stars=None):
     return "\n".join(out)
 
 
+# ---- v14: charts, Today tab, My team page ---------------------------------------------------------------
+import altair as alt
+
+BLUE, ORANGE, GREY, GOLD = "#3b82f6", "#f97316", "#64748b", "#f59e0b"
+
+
+def show_chart(ch):
+    try:
+        st.altair_chart(ch, width="stretch")
+    except TypeError:
+        st.altair_chart(ch, use_container_width=True)
+
+
+def _clean_axis(c):
+    return c.configure_axis(labelFontSize=11, titleFontSize=11).configure_legend(labelFontSize=11, titleFontSize=11, orient="bottom")
+
+
+# ---- data for the league charts -----------------------------------------------------------------------
+@st.cache_data(show_spinner="Building the power rankings trend...")
+def power_trend(_sched, season, decay, alpha, version):
+    """Each team's rating (points better than an average team) after every week of the season, using only games played up to that week."""
+    s = _sched.dropna(subset=["home_score", "away_score"]).copy().sort_values(["season", "week"]).reset_index(drop=True)
+    teams = sorted(set(s["home_team"]) | set(s["away_team"]))
+    tidx = {t: i for i, t in enumerate(teams)}
+    n, m = len(teams), len(s)
+    hi, ai = s["home_team"].map(tidx).values, s["away_team"].map(tidx).values
+    hfa = np.where(s["location"].astype(str).str.lower().eq("neutral"), 0, 1) if "location" in s.columns else np.ones(m)
+    r = np.arange(m)
+    X = np.zeros((2 * m, 2 * n + 1))
+    X[r, hi] = 1
+    X[r, n + ai] = 1
+    X[r, -1] = hfa
+    X[m + r, ai] = 1
+    X[m + r, n + hi] = 1
+    X[m + r, -1] = -hfa
+    y = np.concatenate([s["home_score"].values, s["away_score"].values]).astype(float)
+    key = (s["season"].astype(int) * 100 + s["week"].astype(int)).values
+    rows = []
+    for wk in sorted(int(w) for w in s[s["season"] == season]["week"].unique()):
+        train = key <= int(season) * 100 + wk
+        if train.sum() < 300:
+            continue
+        w = np.where(train, decay ** (int(season) - s["season"].values), 0.0)
+        model = Ridge(alpha=alpha).fit(X, y, sample_weight=np.tile(w, 2))
+        c = model.coef_
+        for t in teams:
+            rows.append({"Team": t, "Week": wk, "Rating": float(c[tidx[t]] - c[n + tidx[t]])})
+    df = pd.DataFrame(rows)
+    if len(df):
+        df["Rank"] = df.groupby("Week")["Rating"].rank(ascending=False, method="first").astype(int)
+    return df
+
+
+@st.cache_data(show_spinner=False)
+def team_epa_table(_pbp, season, n_final):
+    """Offense and defense expected points added per play for every team this season (rush and pass plays)."""
+    if _pbp is None or "epa" not in _pbp.columns:
+        return None
+    d = _pbp[_pbp["play_type"].isin(["run", "pass"]) & _pbp["epa"].notna()]
+    if len(d) < 500:
+        return None
+    off = d.groupby("posteam")["epa"].agg(["mean", "count"])
+    dfn = d.groupby("defteam")["epa"].mean()
+    t = pd.DataFrame({"Team": off.index, "Offense": off["mean"].values, "Defense": dfn.reindex(off.index).values, "Plays": off["count"].values}).dropna()
+    t["Net"] = t["Offense"] - t["Defense"]
+    return t.reset_index(drop=True)
+
+
+# ---- league charts ------------------------------------------------------------------------------------
+def eff_chart(tbl, hi):
+    hi = list(hi)
+    tbl = tbl.copy()
+    tbl["On"] = tbl["Team"].isin(hi)
+    mx, my = float(tbl["Offense"].mean()), float(tbl["Defense"].mean())
+    x = alt.X("Offense:Q", title="Offense: expected points added per play (right = better)", scale=alt.Scale(zero=False))
+    y = alt.Y("Defense:Q", title="Defense: EPA allowed per play (up = better)", scale=alt.Scale(reverse=True, zero=False))
+    col = alt.condition(alt.datum.On, alt.value(GOLD), alt.value(GREY))
+    tip = [alt.Tooltip("Team:N"), alt.Tooltip("Offense:Q", format="+.3f"), alt.Tooltip("Defense:Q", format="+.3f"), alt.Tooltip("Net:Q", format="+.3f", title="Offense minus defense")]
+    pts = alt.Chart(tbl).mark_circle(size=90).encode(x=x, y=y, color=col, tooltip=tip)
+    txt = alt.Chart(tbl).mark_text(dy=-10, fontSize=10, fontWeight="bold").encode(x=x, y=y, text="Team:N", color=col)
+    vr = alt.Chart(pd.DataFrame({"v": [mx]})).mark_rule(strokeDash=[4, 4], color="#94a3b8").encode(x="v:Q")
+    hr = alt.Chart(pd.DataFrame({"v": [my]})).mark_rule(strokeDash=[4, 4], color="#94a3b8").encode(y="v:Q")
+    return _clean_axis((vr + hr + pts + txt).properties(height=420))
+
+
+def trend_chart(df, hi):
+    hi = list(hi)
+    others = df[~df["Team"].isin(hi)]
+    mine = df[df["Team"].isin(hi)]
+    x = alt.X("Week:Q", title="Week", axis=alt.Axis(tickMinStep=1, format="d"))
+    y = alt.Y("Rating:Q", title="Points better than an average team", scale=alt.Scale(zero=False))
+    base = alt.Chart(others).mark_line(color="#94a3b8", opacity=0.30, strokeWidth=1).encode(x=x, y=y, detail="Team:N", tooltip=["Team:N", alt.Tooltip("Rating:Q", format="+.1f"), "Rank:Q"])
+    layers = [base]
+    if len(mine):
+        dom = sorted(set(mine["Team"]))
+        rng_ = [card_color(t_) if card_color(t_).lower() not in ("#0b1f33",) else GOLD for t_ in dom]
+        sc = alt.Scale(domain=dom, range=[GOLD if i == 0 else c_ for i, c_ in enumerate(rng_)] if len(dom) == 1 else rng_)
+        ln = alt.Chart(mine).mark_line(strokeWidth=3, point=True).encode(x=x, y=y, color=alt.Color("Team:N", scale=sc, legend=alt.Legend(title=None)), tooltip=["Team:N", "Week:Q", alt.Tooltip("Rating:Q", format="+.1f"), alt.Tooltip("Rank:Q", title="Power rank")])
+        layers.append(ln)
+    return _clean_axis(alt.layer(*layers).properties(height=360))
+
+
+def cum_epa_df(pg, home, away):
+    """Running total of expected points added by each offense, by minute of the game."""
+    if pg is None or "epa" not in pg.columns:
+        return None
+    d = pg[pg["play_type"].isin(["run", "pass"]) & pg["posteam"].isin([home, away])].copy()
+    if d["epa"].notna().sum() < 20:
+        return None
+    secs = d["time"].map(_mmss).astype(float)
+    q = pd.to_numeric(d["qtr"], errors="coerce").fillna(1).astype(float)
+    d["t"] = np.where(q <= 4, (q - 1) * 900 + (900 - secs), 3600 + (q - 5) * 600 + (600 - secs)) / 60.0
+    rows = [{"t": 0.0, "Team": home, "cum": 0.0}, {"t": 0.0, "Team": away, "cum": 0.0}]
+    for tm in (away, home):
+        sub = d[d["posteam"] == tm]
+        cum = sub["epa"].fillna(0).cumsum().to_numpy()
+        for tt, cc in zip(sub["t"].to_numpy(), cum):
+            rows.append({"t": float(tt), "Team": tm, "cum": float(cc)})
+    return pd.DataFrame(rows)
+
+
+def cum_epa_chart(df, home, away):
+    sc = alt.Scale(domain=[away, home], range=[ORANGE, BLUE])
+    ln = alt.Chart(df).mark_line(interpolate="step-after", strokeWidth=3).encode(
+        x=alt.X("t:Q", title="Game minute", scale=alt.Scale(domain=[0, max(60, float(df["t"].max()))]), axis=alt.Axis(values=[0, 15, 30, 45, 60])),
+        y=alt.Y("cum:Q", title="Cumulative expected points added"), color=alt.Color("Team:N", scale=sc, legend=alt.Legend(title=None)),
+        tooltip=["Team:N", alt.Tooltip("t:Q", title="Minute", format=".0f"), alt.Tooltip("cum:Q", title="Cumulative EPA", format="+.1f")])
+    zero = alt.Chart(pd.DataFrame({"v": [0]})).mark_rule(color="#94a3b8", strokeDash=[3, 3]).encode(y="v:Q")
+    return _clean_axis(alt.layer(zero, ln).properties(height=260))
+
+
+_KCOL = {"good": "#16a34a", "fg": "#84cc16", "dim": "#94a3b8", "bad": "#dc2626"}
+
+
+def drive_chart(drives, team):
+    d = pd.DataFrame([x for x in drives if x["team"] == team])
+    if d.empty:
+        return None
+    d["Result"] = d["res"]
+    d["color"] = d["kind"].map(_KCOL)
+    d["#"] = np.arange(1, len(d) + 1)
+    d["label"] = d["q"].map(lambda q: f"Q{q}" if q < 5 else "OT")
+    return alt.Chart(d).mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3).encode(
+        x=alt.X("#:O", title=f"{team} drives, in order", axis=alt.Axis(labelAngle=0)), y=alt.Y("yds:Q", title="Yards"),
+        color=alt.Color("color:N", scale=None), tooltip=[alt.Tooltip("label:N", title="Quarter"), "Result:N", alt.Tooltip("yds:Q", title="Yards"), alt.Tooltip("plays:Q", title="Plays"), alt.Tooltip("start:N", title="Started"), alt.Tooltip("top:N", title="Time")]).properties(height=170)
+
+
+def margin_chart(dist, h, a, spread):
+    d = pd.DataFrame({"m": dist.index.astype(int), "pct": dist.values.astype(float)})
+    if spread is not None:
+        d["side"] = np.where(d["m"] > spread, f"{h} covers", np.where(d["m"] < spread, f"{a} covers", "Push"))
+        dom = [f"{h} covers", f"{a} covers", "Push"]
+    else:
+        d["side"] = np.where(d["m"] > 0, f"{h} wins", np.where(d["m"] < 0, f"{a} wins", "Tie"))
+        dom = [f"{h} wins", f"{a} wins", "Tie"]
+    bars = alt.Chart(d).mark_bar().encode(x=alt.X("m:Q", title=f"Final margin (positive = {h} wins)", scale=alt.Scale(domain=[-40, 40])), y=alt.Y("pct:Q", title="% of simulations"),
+                                          color=alt.Color("side:N", scale=alt.Scale(domain=dom, range=[BLUE, ORANGE, GREY]), legend=alt.Legend(title=None)),
+                                          tooltip=[alt.Tooltip("m:Q", title="Margin"), alt.Tooltip("pct:Q", title="% of sims", format=".1f"), "side:N"])
+    layers = [bars]
+    if spread is not None:
+        rl = alt.Chart(pd.DataFrame({"v": [float(spread)], "t": [f"Line: {h} {-spread:+g}" if spread != 0 else "Pick'em"]}))
+        layers.append(rl.mark_rule(color="#facc15", strokeWidth=2).encode(x="v:Q"))
+        layers.append(rl.mark_text(color="#ca8a04", dy=-6, align="left", dx=4, fontSize=11, fontWeight="bold", baseline="top").encode(x="v:Q", y=alt.value(2), text="t:N"))
+    return _clean_axis(alt.layer(*layers).properties(height=250))
+
+
+def total_chart(tot, h, a, line):
+    t = np.clip(np.asarray(tot).astype(int), 10, 90)
+    vc = pd.Series(t).value_counts(normalize=True).sort_index().reindex(range(10, 91), fill_value=0) * 100
+    d = pd.DataFrame({"pts": vc.index.astype(int), "pct": vc.values})
+    if line is not None:
+        d["side"] = np.where(d["pts"] > line, "Over", np.where(d["pts"] < line, "Under", "Push"))
+        dom = ["Over", "Under", "Push"]
+    else:
+        d["side"] = "Total points"
+        dom = ["Total points"]
+    bars = alt.Chart(d).mark_bar().encode(x=alt.X("pts:Q", title="Combined points", scale=alt.Scale(domain=[10, 90])), y=alt.Y("pct:Q", title="% of simulations"),
+                                          color=alt.Color("side:N", scale=alt.Scale(domain=dom, range=([GOLD, BLUE, GREY] if line is not None else [BLUE])), legend=alt.Legend(title=None)),
+                                          tooltip=[alt.Tooltip("pts:Q", title="Points"), alt.Tooltip("pct:Q", format=".1f", title="% of sims"), "side:N"])
+    layers = [bars]
+    if line is not None:
+        rl = alt.Chart(pd.DataFrame({"v": [float(line)], "t": [f"Line: {line:g}"]}))
+        layers.append(rl.mark_rule(color="#facc15", strokeWidth=2).encode(x="v:Q"))
+        layers.append(rl.mark_text(color="#ca8a04", dy=-6, align="left", dx=4, fontSize=11, fontWeight="bold", baseline="top").encode(x="v:Q", y=alt.value(2), text="t:N"))
+    return _clean_axis(alt.layer(*layers).properties(height=220))
+
+
+def league_charts(pbp_tbl, trend, hi, key):
+    """Both league charts, with a picker for which teams to highlight."""
+    teams_all = sorted(set(trend["Team"])) if trend is not None and len(trend) else (sorted(pbp_tbl["Team"]) if pbp_tbl is not None else [])
+    hi = st.multiselect("Highlight teams", teams_all, default=[t_ for t_ in hi if t_ in teams_all], key=f"lc_hi_{key}")
+    st.markdown("**Who is actually good: offense vs defense**")
+    if pbp_tbl is None:
+        st.caption("Play-by-play data is not available right now.")
+    else:
+        show_chart(eff_chart(pbp_tbl, hi))
+        st.caption("Each dot is a team this season, using expected points added (EPA) per rush or pass play. The top-right corner is the best: good offense and good defense. Dashed lines mark the league average.")
+    st.markdown("**Power rankings over time**")
+    if trend is None or trend.empty:
+        st.caption("Not enough games yet.")
+    else:
+        show_chart(trend_chart(trend, hi))
+        last = trend[trend["Week"] == trend["Week"].max()].sort_values("Rank")
+        st.caption("Each line is a team's rating after that week: how many points better than an average team it is expected to be, built only from games played up to then. Grey lines are the rest of the league. "
+                   "Top 5 now: " + ", ".join(f"{r_['Team']} ({r_['Rating']:+.1f})" for r_ in last.head(5).to_dict("records")) + ".")
+    return hi
+
+
+# ---- Today and My team -------------------------------------------------------------------------------
+V14_CSS = """
+<style>
+.mt-chips{display:flex;gap:.35rem;flex-wrap:wrap;margin:.3rem 0 .6rem}
+.mt-chip{padding:.18rem .55rem;border-radius:8px;font-size:.78rem;font-weight:700;border:1px solid rgba(148,163,184,.4)}
+.mt-W{background:rgba(22,163,74,.16);color:#16a34a;border-color:rgba(22,163,74,.45)}
+.mt-L{background:rgba(220,38,38,.14);color:#dc2626;border-color:rgba(220,38,38,.4)}
+.mt-T{background:rgba(148,163,184,.2)}
+.mt-stats{display:flex;gap:.6rem;flex-wrap:wrap;margin-top:.55rem}
+.mt-stats div{background:rgba(2,6,23,.35);border-radius:10px;padding:.35rem .65rem;font-size:.78rem}
+.mt-stats b{display:block;font-size:1.05rem}
+.td-fin{border-left:4px solid #64748b;padding:.45rem .7rem;margin:.4rem 0;border-radius:6px;background:rgba(148,163,184,.12);font-size:.9rem}
+.td-fin small{display:block;opacity:.8;margin-top:.15rem}
+</style>
+"""
+
+
+def _ctx_slate(ctx, week, sims=2500):
+    """The quick simulation of one week's unplayed games, reusing the Setup settings; kept for the session."""
+    store = st.session_state.setdefault("slates14", {})
+    key = (int(week), ctx["version"], int(bool(ctx["use_inj"])), int(bool(ctx["use_ros_eff"])), int(bool(ctx["use_style"])), sims)
+    if key not in store:
+        S_sl = ctx["S_all"] if (ctx["use_style"] and ctx["S_all"]) else None
+        store[key] = run_slate(ctx["R"], S_sl, ctx["sched"], ctx["latest"], int(week), sims, ctx["qbs"], ctx["qbs0"], ctx["use_ros_eff"], ctx["inj_df"], ctx["use_inj"], set(ctx["weeks"]),
+                               dict(ctx["SITU"], apply=ctx["use_situ"]))
+        for k_ in list(store)[:-4]:
+            del store[k_]
+    return store[key]
+
+
+def _card_from_row(r):
+    return game_card_html(r["_away"], r["_home"], r["_p_home"], (r["_sim_t"] - r["_sim_m"]) / 2, (r["_sim_t"] + r["_sim_m"]) / 2, r.get("_spread"), r.get("_total"), r.get("_mkt_p"),
+                          r.get("_qb_a"), r.get("_qb_h"), str(r.get("Date", "")), r.get("Rest & travel", ""))
+
+
+def team_games(sched, season, team):
+    g = sched[(sched["season"] == season) & ((sched["home_team"] == team) | (sched["away_team"] == team))].sort_values(["week", "gameday"])
+    out = []
+    for r in g.to_dict("records"):
+        home = r["home_team"] == team
+        done = pd.notna(r["home_score"]) and pd.notna(r["away_score"])
+        pf, pa = (r["home_score"], r["away_score"]) if home else (r["away_score"], r["home_score"])
+        res = None
+        if done:
+            res = "W" if pf > pa else ("L" if pf < pa else "T")
+        out.append({"week": int(r["week"]), "opp": r["away_team"] if home else r["home_team"], "home": home, "done": done, "pf": int(pf) if done else None, "pa": int(pa) if done else None,
+                    "res": res, "date": str(r.get("gameday", ""))[5:], "row": r})
+    return out
+
+
+def _quick_p(R, home, away, neutral):
+    mu_h, mu_a = expected_points(R, home, away, neutral)
+    return float(_phi((mu_h - mu_a) / 13.4))
+
+
+def render_today(ctx):
+    st.markdown(V14_CSS, unsafe_allow_html=True)
+    sched, latest, teams = ctx["sched"], ctx["latest"], ctx["teams"]
+    cur = sched[sched["season"] == latest]
+    open_w = sorted(int(w) for w in cur[cur["home_score"].isna()]["week"].unique())
+    fav = st.session_state.get("fav_team", ctx["fav_default"])
+    follow = st.multiselect("Teams I follow", teams, key="follow_teams", help="Their games are listed first. Pick your main team on the My team tab; the choice is saved in this page's web address, so bookmark it to keep it.")
+    try:
+        st.query_params["follow"] = ",".join(follow)
+    except Exception:
+        pass
+    prof = safe_profile(st.session_state.get("bet_profile", "me"))
+    try:
+        bets = load_bets(prof)
+        ob = bets[bets["status"] == "open"] if len(bets) else bets
+    except Exception:
+        ob = pd.DataFrame()
+    if not open_w:
+        st.info("There are no unplayed games left on this season's schedule.")
+        wk, sl = None, pd.DataFrame()
+    else:
+        wk = open_w[0]
+        with st.spinner("Simulating this week's games..."):
+            sl = _ctx_slate(ctx, wk)
+    done_wk = cur[(cur["week"] == wk) & cur["home_score"].notna()] if wk is not None else cur.iloc[0:0]
+    with st.container(key="kpis_today"):
+        k = st.columns(4)
+        k[0].metric("This week", week_label(wk) if wk is not None else "Season over")
+        k[1].metric("Games left", f"{len(sl)}", help=f"{len(done_wk)} already final this week" if len(done_wk) else None)
+        k[2].metric("Open bets", f"{len(ob)}")
+        k[3].metric("At risk", f"${float(pd.to_numeric(ob['stake'], errors='coerce').sum()):,.0f}" if len(ob) else "$0")
+    if wk is not None and len(sl):
+        mine = [r for r in sl.to_dict("records") if r["_home"] in follow or r["_away"] in follow]
+        st.subheader("Your teams this week")
+        if mine:
+            st.markdown('<div class="g7grid">' + "".join(_card_from_row(r) for r in mine) + "</div>", unsafe_allow_html=True)
+        else:
+            byes = [t_ for t_ in follow]
+            st.caption("None of your teams has a game left this week" + (" (bye or already played)." if byes else ". Pick teams above."))
+        wp = weekly_picks(sl)
+        if wp:
+            st.subheader("Picks of the week")
+            st.markdown('<div class="g7grid">' + "".join(pick_card_html(k_, wp[k_]) for k_ in ("lock", "upset", "coin") if k_ in wp) + "</div>", unsafe_allow_html=True)
+        gaps = sl[sl["_mkt_p"].notna()].copy() if "_mkt_p" in sl.columns else pd.DataFrame()
+        if len(gaps):
+            gaps["_gap"] = (gaps["_p_home"] - gaps["_mkt_p"]).abs()
+            top = gaps.sort_values("_gap", ascending=False).head(3)
+            st.subheader("Where the model and the market disagree most")
+            for r in top.to_dict("records"):
+                side = r["_home"] if r["_p_home"] > r["_mkt_p"] else r["_away"]
+                ps = r["_p_home"] if side == r["_home"] else 1 - r["_p_home"]
+                pm = r["_mkt_p"] if side == r["_home"] else 1 - r["_mkt_p"]
+                st.markdown(f"- **{r['_away']} @ {r['_home']}**: the model gives {side} {ps * 100:.0f}% to win, the market {pm * 100:.0f}%.")
+            st.caption("A big gap is a reason to look closer, not a bet on its own: the market knows things the model doesn't.")
+        rest = [r for r in sl.to_dict("records") if r not in mine]
+        if rest:
+            with st.expander(f"All other games this week ({len(rest)})"):
+                st.markdown('<div class="g7grid">' + "".join(_card_from_row(r) for r in rest) + "</div>", unsafe_allow_html=True)
+    # games that just finished, with the first lines of their recap
+    fin = cur[cur["home_score"].notna() & cur["away_score"].notna()].copy()
+    if len(fin):
+        fin["_gd"] = pd.to_datetime(fin["gameday"], errors="coerce")
+        recent = fin.sort_values("_gd", ascending=False).head(4)
+        st.subheader("Just finished")
+        try:
+            pbp = load_recap_pbp(int(latest), int(len(fin)))
+        except Exception:
+            pbp = None
+        for g in recent.to_dict("records"):
+            gp = pbp[pbp["game_id"] == g.get("game_id")] if pbp is not None and "game_id" in g else None
+            try:
+                rc = build_recap(g, gp)
+                ln = recap_lines(rc)
+                txt = " ".join(ln[:2])
+                why = f"<small>{_html.escape(rc['why'][0])}</small>" if rc.get("why") else ""
+                tag = " &#9889; upset" if rc["upset"] else ""
+                st.markdown(f'<div class="td-fin"><b>{_html.escape(rc["away"])} {rc["as"]} @ {_html.escape(rc["home"])} {rc["hs"]}</b>{tag}<small>{_html.escape(txt)}</small>{why}</div>', unsafe_allow_html=True)
+            except Exception:
+                st.markdown(f'<div class="td-fin"><b>{g["away_team"]} {int(g["away_score"])} @ {g["home_team"]} {int(g["home_score"])}</b></div>', unsafe_allow_html=True)
+        st.caption("The full recaps, replays and share pictures are on the Recaps tab.")
+    st.subheader("Your open bets")
+    if len(ob):
+        show = ob[["desc", "odds", "stake", "gameday"]].rename(columns={"desc": "Bet", "odds": "Odds", "stake": "Stake", "gameday": "Game day"})
+        st.dataframe(show, hide_index=True)
+    else:
+        st.caption("No open bets right now. Place one on the Bets tab and it will show up here.")
+
+
+def render_myteam(ctx):
+    st.markdown(V14_CSS, unsafe_allow_html=True)
+    st.markdown(RECAP_CSS, unsafe_allow_html=True)
+    sched, latest, teams, R = ctx["sched"], ctx["latest"], ctx["teams"], ctx["R"]
+    fav = st.selectbox("My team", teams, key="fav_team")
+    try:
+        st.query_params["team"] = fav
+    except Exception:
+        pass
+    tg = team_games(sched, latest, fav)
+    done = [x for x in tg if x["done"]]
+    nxt = next((x for x in tg if not x["done"]), None)
+    w_ = sum(1 for x in done if x["res"] == "W")
+    l_ = sum(1 for x in done if x["res"] == "L")
+    t_ = sum(1 for x in done if x["res"] == "T")
+    rec = f"{w_}-{l_}" + (f"-{t_}" if t_ else "")
+    pf = sum(x["pf"] for x in done)
+    pa = sum(x["pa"] for x in done)
+    streak = ""
+    if done:
+        last = done[-1]["res"]
+        n = 0
+        for x in reversed(done):
+            if x["res"] == last:
+                n += 1
+            else:
+                break
+        streak = f"{last}{n}"
+    try:
+        trend = power_trend(sched, latest, ctx["decay"], ctx["alpha"], ctx["version"])
+    except Exception:
+        trend = None
+    rk = rt = None
+    if trend is not None and len(trend):
+        lw = trend[trend["Week"] == trend["Week"].max()]
+        r_ = lw[lw["Team"] == fav]
+        if len(r_):
+            rk, rt = int(r_["Rank"].iloc[0]), float(r_["Rating"].iloc[0])
+    offs = sorted(teams, key=lambda t: -R["off"][t])
+    defs = sorted(teams, key=lambda t: R["dfn"][t])
+    col = card_color(fav)
+    conf = "AFC" if fav in CONFS["AFC"] else "NFC"
+    gp_ = max(len(done), 1)
+    stats = [("Record", rec), ("Streak", streak or "-"), ("Points for / game", f"{pf / gp_:.1f}" if done else "-"), ("Points against / game", f"{pa / gp_:.1f}" if done else "-"),
+             ("Offense rank", f"#{offs.index(fav) + 1}"), ("Defense rank", f"#{defs.index(fav) + 1}")]
+    st.markdown(f'<div class="g7card g7hero" style="background:linear-gradient(110deg,{col}f0 0%,#0f172a 75%)"><div class="g7top"><span>{conf} &middot; {_html.escape(TEAM_DIV.get(fav, ""))}</span>'
+                f'<span>{("Power rank #%d (%+.1f)" % (rk, rt)) if rk else ""}</span></div><div class="g7row"><div class="g7team" style="font-size:2.6rem">{fav}</div></div>'
+                '<div class="mt-stats">' + "".join(f"<div>{lab}<b>{val}</b></div>" for lab, val in stats) + "</div></div>", unsafe_allow_html=True)
+    if done:
+        chips = "".join(f'<span class="mt-chip mt-{x["res"]}">{x["res"]} {x["pf"]}-{x["pa"]} {"vs" if x["home"] else "@"} {x["opp"]}</span>' for x in done[-5:])
+        st.markdown(f'<div class="mt-chips">{chips}</div>', unsafe_allow_html=True)
+    st.subheader("Next game")
+    if nxt is None:
+        st.info("No unplayed games left for this team this season.")
+    else:
+        try:
+            with st.spinner("Simulating the next game..."):
+                sl = _ctx_slate(ctx, nxt["week"])
+            rr = [r for r in sl.to_dict("records") if r["_home"] == fav or r["_away"] == fav]
+            if rr:
+                st.markdown(_card_from_row(rr[0]).replace('class="g7card"', 'class="g7card g7hero"'), unsafe_allow_html=True)
+            st.caption(f"{week_label(nxt['week'])}. Quick simulation with the Setup tab's settings; open the Game tab for the full simulation with lineups.")
+        except Exception:
+            st.write(f"{week_label(nxt['week'])}: {'vs' if nxt['home'] else '@'} {nxt['opp']}")
+    if done:
+        gl = done[-1]["row"]
+        if st.session_state.get("mt_watch") == gl.get("game_id"):
+            if st.button("Close the replay", key="mt_close"):
+                st.session_state["mt_watch"] = None
+                st.rerun()
+            try:
+                fin_n = int(len(sched[(sched["season"] == latest) & sched["home_score"].notna()]))
+                pbp = load_recap_pbp(int(latest), fin_n)
+                gp = pbp[pbp["game_id"] == gl.get("game_id")]
+                html = build_replay_html(gl, gp, recap_names(ctx["pl"], len(ctx["pl"])), recap_pos(ctx["pl"], len(ctx["pl"])), jersey_numbers(ctx["ros_df"], (gl["home_team"], gl["away_team"])))
+            except Exception:
+                html = None
+            if html:
+                show_html(html, 1500)
+            else:
+                st.info("The play-by-play for that game isn't published yet (it usually posts the next morning).")
+        elif st.button("▶ Watch their last game on the field", key="mt_watch_btn"):
+            st.session_state["mt_watch"] = gl.get("game_id")
+            st.rerun()
+    st.subheader("Schedule")
+    rows = []
+    for x in tg:
+        if x["done"]:
+            rr_ = f"{x['res']} {x['pf']}-{x['pa']}"
+            pr = ""
+        else:
+            h_, a_ = (fav, x["opp"]) if x["home"] else (x["opp"], fav)
+            neutral = str(x["row"].get("location", "")).lower() == "neutral"
+            ph = _quick_p(R, h_, a_, neutral)
+            pr = f"{(ph if x['home'] else 1 - ph) * 100:.0f}%"
+            rr_ = "to play"
+        rows.append({"Week": x["week"], "Date": x["date"], "Opponent": ("vs " if x["home"] else "@ ") + x["opp"], "Result": rr_, "Win chance": pr})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, height=min(36 * (len(rows) + 1) + 3, 640))
+    st.caption("Win chance for games still to play comes from the team ratings alone (no lineups), so it can differ a little from the Game tab.")
+    st.subheader("Injuries")
+    try:
+        inj_df = ctx["inj_df"]
+        wks = sorted(int(w) for w in inj_df["week"].dropna().unique()) if len(inj_df) else []
+        wk_i = (max([w for w in wks if nxt is None or w <= nxt["week"]] or wks) if wks else None)
+        im = inj_lookup(inj_df, fav, wk_i) if wk_i else {}
+        if not im:
+            st.caption("No injuries listed for this team on the latest report.")
+        else:
+            order = {"Out": 0, "Doubtful": 1, "Questionable": 2}
+            lst = sorted(im.values(), key=lambda e: (order.get(e["status"], 3), str(e["pos"])))
+            st.dataframe(pd.DataFrame([{"Player": e["name"], "Position": e["pos"], "Status": e["status"], "Injury": e["injury"]} for e in lst]), hide_index=True, height=min(36 * (len(lst) + 1) + 3, 420))
+            st.caption(f"Injury report for week {wk_i}.")
+    except Exception:
+        st.caption("The injury report could not be read right now.")
+    st.subheader("Where they stand in the league")
+    try:
+        pbp = load_recap_pbp(int(latest), int(len(sched[(sched['season'] == latest) & sched['home_score'].notna()])))
+        tbl = team_epa_table(pbp, int(latest), int(len(sched[(sched['season'] == latest) & sched['home_score'].notna()])))
+    except Exception:
+        tbl = None
+    show_chart_ok = True
+    if tbl is not None:
+        st.markdown("**Offense vs defense, all 32 teams**")
+        show_chart(eff_chart(tbl, [fav]))
+        r_ = tbl[tbl["Team"] == fav]
+        if len(r_):
+            ro = int((tbl["Offense"] > float(r_["Offense"].iloc[0])).sum()) + 1
+            rd = int((tbl["Defense"] < float(r_["Defense"].iloc[0])).sum()) + 1
+            st.caption(f"By EPA this season, {fav} is #{ro} on offense and #{rd} on defense (EPA = expected points added per rush or pass play). The ranks in the card at the top come from the team ratings, which also use past seasons and the strength of opponents, so they can differ.")
+    if trend is not None and len(trend):
+        st.markdown("**Power rating by week**")
+        show_chart(trend_chart(trend, [fav]))
+        st.caption("Your team in gold, the rest of the league in grey. Higher means a stronger team.")
+
+
 # =====================================================================
 # APP
 # =====================================================================
@@ -5361,7 +5847,7 @@ with st.container(key="matchbar"):
     mb3, mb4 = st.columns([1, 1])
     neutral = mb3.checkbox("Neutral site")
     run = mb4.button("▶ Simulate game", type="primary", key="run_btn")
-t_game, t_field, t_players, t_bets, t_week, t_recap, t_pickem, t_season, t_teams, t_setup = st.tabs(["Game", "Field", "Players", "Bets", "Week", "Recaps", "Pick'em", "Season", "Teams", "Setup"])
+t_today, t_myteam, t_game, t_field, t_players, t_bets, t_week, t_recap, t_pickem, t_season, t_teams, t_setup = st.tabs(["Today", "My team", "Game", "Field", "Players", "Bets", "Week", "Recaps", "Pick'em", "Season", "Teams", "Setup"])
 with t_season:
     tab_season, tab_race, tab_riv = st.tabs(["Odds", "Race", "Rivalries"])
 with t_players:
@@ -5369,7 +5855,7 @@ with t_players:
 with t_bets:
     tab_props, tab_slip, tab_sgp, tab_mybets, tab_bet, tab_track = st.tabs(["Props board", "Place a bet", "Parlay", "My bets", "Value finder", "Model picks"])
 with t_teams:
-    tab_bt, tab_roster, tab_inj, tab_style, tab_ratings = st.tabs(["Backtest", "Rosters", "Injuries", "Team style", "Ratings"])
+    tab_bt, tab_roster, tab_inj, tab_style, tab_ratings, tab_charts = st.tabs(["Backtest", "Rosters", "Injuries", "Team style", "Ratings", "Charts"])
 tab_game, tab_anim, tab_slate, tab_drives = t_game, t_field, t_week, tab_pbp
 
 with t_setup:
@@ -5592,6 +6078,44 @@ if run:
 
 res = st.session_state.get("res")
 pass
+
+_ctx14 = None
+try:
+    _qt = st.query_params.get("team", "SEA")
+    _fd = _qt if _qt in teams else ("SEA" if "SEA" in teams else teams[0])
+    if st.session_state.get("fav_team") not in teams:
+        st.session_state["fav_team"] = _fd
+    if "follow_teams" not in st.session_state:
+        _qf = [x for x in str(st.query_params.get("follow", "")).split(",") if x in teams]
+        st.session_state["follow_teams"] = _qf or [st.session_state["fav_team"]]
+    _ctx14 = {"sched": sched, "latest": latest, "teams": teams, "R": R, "decay": decay, "alpha": alpha, "version": version, "S_all": S_all, "use_style": use_style, "qbs": qbs, "qbs0": qbs0,
+              "use_ros_eff": bool((use_ros and not ros_df.empty) or use_depth), "inj_df": inj_df, "use_inj": use_inj, "weeks": weeks, "SITU": SITU, "use_situ": use_situ, "pl": pl, "ros_df": ros_df,
+              "fav_default": _fd}
+except Exception as _e14:
+    st.error(f"Could not set up the Today and My team pages: {_e14}")
+
+with t_today:
+    if _ctx14 is not None:
+        try:
+            render_today(_ctx14)
+        except Exception as _e:
+            st.error(f"The Today page hit a problem: {_e}")
+
+with t_myteam:
+    if _ctx14 is not None:
+        try:
+            render_myteam(_ctx14)
+        except Exception as _e:
+            st.error(f"The My team page hit a problem: {_e}")
+
+with tab_charts:
+    try:
+        _n_fin = int(len(sched[(sched["season"] == latest) & sched["home_score"].notna()]))
+        _tbl = team_epa_table(load_recap_pbp(int(latest), _n_fin), int(latest), _n_fin)
+        _trend = power_trend(sched, latest, decay, alpha, version)
+        league_charts(_tbl, _trend, [st.session_state.get("fav_team", "SEA")], "teams")
+    except Exception as _e:
+        st.error(f"The charts hit a problem: {_e}")
 
 with tab_slate:
     open_weeks = sorted(int(w) for w in sched[(sched["season"] == latest) & sched["home_score"].isna()]["week"].unique())
@@ -6017,6 +6541,22 @@ with t_recap:
                     st.caption("The replay becomes available once the play-by-play is published (usually the next morning).")
                 _pt = recap_parts(_rc, _stars, _lines, your_results(_rc, _preds, _pr, _br))
                 st.markdown(_pt["top"], unsafe_allow_html=True)
+                if _rc["has_pbp"] and st.checkbox("Show game charts (expected points and drives)", key=f"rc_ch_{_wid}"):
+                    try:
+                        _ce = cum_epa_df(_gp, _rc["home"], _rc["away"])
+                        if _ce is not None:
+                            st.markdown('<div class="rc-h">Which offense was winning the game</div>', unsafe_allow_html=True)
+                            show_chart(cum_epa_chart(_ce, _rc["home"], _rc["away"]))
+                            st.caption("The running total of expected points added by each offense. The team whose line is higher was moving the ball better at that point, whatever the scoreboard said.")
+                        if _rc.get("drives"):
+                            st.markdown('<div class="rc-h">Yards on every drive</div>', unsafe_allow_html=True)
+                            for _tm in (_rc["away"], _rc["home"]):
+                                _dc = drive_chart(_rc["drives"], _tm)
+                                if _dc is not None:
+                                    show_chart(_dc)
+                            st.caption("Green = touchdown, light green = field goal, red = turnover or turned over on downs, grey = punt or end of half.")
+                    except Exception as _e:
+                        st.caption(f"The charts could not be drawn: {_e}")
                 if _pt["swings"]:
                     st.markdown(_pt["swings_head"], unsafe_allow_html=True)
                     for _k, (_card, _pid) in enumerate(_pt["swings"]):
@@ -6143,7 +6683,7 @@ with tab_bt:
         cal = bt_calibration(bt)
         st.dataframe(cal, hide_index=True)
         if len(cal):
-            st.bar_chart(cal.set_index("Favorite's predicted chance")[["Predicted", "Actual"]])
+            st.bar_chart(cal.set_index("Favorite predicted chance")[["Predicted", "Actual"]])
         st.caption("Each row groups games by how likely the model said the favorite was to win, then shows how often the favorite really won. Predicted and Actual should be close.")
         wk = bt.assign(right=((bt["pred_m"] > 0) == (bt["act_m"] > 0)) & (bt["act_m"] != 0)).groupby(["Season", "Week"]).agg(Games=("right", "size"), Right=("right", "sum"), MAE=("act_m", lambda s: 0.0)).reset_index()
         wk["MAE"] = bt.assign(e=(bt["act_m"] - bt["pred_m"]).abs()).groupby(["Season", "Week"])["e"].mean().values.round(1)
@@ -6328,7 +6868,9 @@ else:
         mc = np.clip(margin, -40, 40)
         dist = pd.Series(mc).value_counts().sort_index().reindex(range(-40, 41), fill_value=0)
         st.subheader(f"How often each margin happens (positive = {h} wins)")
-        st.bar_chart(dist / len(mc) * 100)
+        show_chart(margin_chart(dist / len(mc) * 100, h, a, _mk.get("spread")))
+        st.subheader("How many points are scored")
+        show_chart(total_chart(hs + as_, h, a, _mk.get("total")))
         st.caption("Scores are built from touchdowns, extra points, field goals, and the occasional defensive score, so common football numbers (3, 7, 10, 14) show up more often than in a smooth bell curve. Watch a full game play out on the Field tab.")
         show_line_box(res)
         st.subheader("What-if lab")
