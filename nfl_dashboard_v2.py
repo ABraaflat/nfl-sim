@@ -4260,7 +4260,7 @@ def _clean_desc(d):
     d = str(d or "")
     d = _re2.sub(r"\([^)]*\)", "", d)                  # clock, formation and other parentheses
     d = _re2.sub(r"\b([A-Z]{2,3})-\d{1,2}-(?=[A-Z]\.)", r"\1 ", d)
-    d = _re2.sub(r"\b\d{1,2}-(?=[A-Z]\.)", "", d)      # jersey numbers
+    d = _re2.sub(r"\b\d{1,2}-(?=[A-Z][A-Za-z]*\.)", "", d)      # jersey numbers
     d = _re2.sub(r"\s+", " ", d)
     d = _re2.sub(r"\s+([.,;])", r"\1", d).strip()
     return d if len(d) <= 150 else d[:147].rstrip() + "..."
@@ -4309,7 +4309,7 @@ def _stars_pbp(pg, names, teams):
         add(pid, g["receiver_player_name"].iloc[0], g["posteam"].iloc[0], yds / 10.0 + 6 * td + 0.5 * len(g),
             {"rec": f"{len(g)} rec, {int(yds)} yds" + (f", {int(td)} TD" if td else "")})
     top = sorted(sc.values(), key=lambda d: -d["s"])[:3]
-    return [{"name": d["name"], "team": d["team"], "line": " | ".join(d["bits"][k] for k in ("pass", "rush", "rec") if k in d["bits"])} for d in top if d["team"] in teams]
+    return [{"name": d["name"], "team": d["team"], "s": float(d["s"]), "line": " | ".join(d["bits"][k] for k in ("pass", "rush", "rec") if k in d["bits"])} for d in top if d["team"] in teams]
 
 
 def build_recap(g, pbp):
@@ -5617,7 +5617,7 @@ def render_today(ctx):
                 st.markdown(f'<div class="td-fin"><b>{_html.escape(rc["away"])} {rc["as"]} @ {_html.escape(rc["home"])} {rc["hs"]}</b>{tag}<small>{_html.escape(txt)}</small>{why}</div>', unsafe_allow_html=True)
             except Exception:
                 st.markdown(f'<div class="td-fin"><b>{g["away_team"]} {int(g["away_score"])} @ {g["home_team"]} {int(g["home_score"])}</b></div>', unsafe_allow_html=True)
-        st.caption("The full recaps, replays and share pictures are on the Recaps tab.")
+        st.caption("The full previews, recaps, replays and share pictures are on the Game Center tab.")
     st.subheader("Your open bets")
     if len(ob):
         show = ob[["desc", "odds", "stake", "gameday"]].rename(columns={"desc": "Bet", "odds": "Odds", "stake": "Stake", "gameday": "Game day"})
@@ -5762,6 +5762,1697 @@ def render_myteam(ctx):
 
 
 # =====================================================================
+# GAME CENTER (v15): previews written from the data
+# =====================================================================
+import zlib as _zlib
+
+# extra play-by-play columns the written previews and recaps use (only the ones the data has are loaded)
+RECAP3_COLS = ["week", "season_type", "kicker_player_id", "kicker_player_name", "td_team", "td_player_id", "td_player_name", "sack_player_id", "sack_player_name",
+               "half_sack_1_player_id", "half_sack_2_player_id", "interception_player_id", "interception_player_name", "forced_fumble_player_1_player_id",
+               "forced_fumble_player_1_player_name", "tackle_for_loss_1_player_id", "safety", "success", "fourth_down_converted", "fourth_down_failed", "return_yards",
+               "touchdown", "yards_after_catch", "qb_dropback", "epa"]
+for _c in RECAP3_COLS:
+    if _c not in RECAP_PBP_COLS:
+        RECAP_PBP_COLS.append(_c)
+
+TEAM_CITY = {"ARI": "Arizona", "ATL": "Atlanta", "BAL": "Baltimore", "BUF": "Buffalo", "CAR": "Carolina", "CHI": "Chicago", "CIN": "Cincinnati", "CLE": "Cleveland", "DAL": "Dallas",
+             "DEN": "Denver", "DET": "Detroit", "GB": "Green Bay", "HOU": "Houston", "IND": "Indianapolis", "JAX": "Jacksonville", "KC": "Kansas City", "LV": "Las Vegas",
+             "LAC": "Los Angeles", "LA": "Los Angeles", "MIA": "Miami", "MIN": "Minnesota", "NE": "New England", "NO": "New Orleans", "NYG": "New York", "NYJ": "New York",
+             "PHI": "Philadelphia", "PIT": "Pittsburgh", "SEA": "Seattle", "SF": "San Francisco", "TB": "Tampa Bay", "TEN": "Tennessee", "WAS": "Washington"}
+TEAM_NICK = {"ARI": "Cardinals", "ATL": "Falcons", "BAL": "Ravens", "BUF": "Bills", "CAR": "Panthers", "CHI": "Bears", "CIN": "Bengals", "CLE": "Browns", "DAL": "Cowboys",
+             "DEN": "Broncos", "DET": "Lions", "GB": "Packers", "HOU": "Texans", "IND": "Colts", "JAX": "Jaguars", "KC": "Chiefs", "LV": "Raiders", "LAC": "Chargers", "LA": "Rams",
+             "MIA": "Dolphins", "MIN": "Vikings", "NE": "Patriots", "NO": "Saints", "NYG": "Giants", "NYJ": "Jets", "PHI": "Eagles", "PIT": "Steelers", "SEA": "Seahawks",
+             "SF": "49ers", "TB": "Buccaneers", "TEN": "Titans", "WAS": "Commanders"}
+
+
+def _city(t):
+    return TEAM_CITY.get(t, t)
+
+
+def _nick(t):
+    return TEAM_NICK.get(t, t)
+
+
+def _pv(seed, slot, options):
+    """Picks one of several phrasings, the same way every time for the same game and slot, but differently from game to game."""
+    return options[_zlib.crc32(f"{seed}|{slot}".encode()) % len(options)]
+
+
+def _ord(n):
+    n = int(n)
+    if 10 <= n % 100 <= 20:
+        return f"{n}th"
+    return f"{n}" + {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+
+
+def _and(items):
+    items = [str(i) for i in items if i]
+    if len(items) <= 1:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def _pl(n, word, plural=None):
+    return f"{n} {word if n == 1 else (plural or word + 's')}"
+
+
+def _cap(s):
+    s = str(s)
+    return s[:1].upper() + s[1:]
+
+
+def _rec(w, l, t=0):
+    return f"{w}-{l}" + (f"-{t}" if t else "")
+
+
+def _day_time(row):
+    """('Sunday', '1:00 PM ET') from the schedule row."""
+    day = tm = ""
+    try:
+        d = pd.to_datetime(row.get("gameday"), errors="coerce")
+        if pd.notna(d):
+            day = d.strftime("%A")
+    except Exception:
+        pass
+    try:
+        t = str(row.get("gametime") or "")
+        if ":" in t:
+            hh, mm = int(t.split(":")[0]), int(t.split(":")[1][:2])
+            tm = f"{(hh % 12) or 12}:{mm:02d} {'PM' if hh >= 12 else 'AM'} ET"
+    except Exception:
+        pass
+    return day, tm
+
+
+# ---- team form, standings, efficiency ---------------------------------------------------------------
+def team_form(sched, season, week, team):
+    """Everything about how a team has played in the games before `week` this season."""
+    s = sched[(sched["season"] == season) & (sched["week"] < week) & sched["home_score"].notna() & sched["away_score"].notna()
+              & ((sched["home_team"] == team) | (sched["away_team"] == team))].sort_values(["week", "gameday"])
+    rows = []
+    for r in s.to_dict("records"):
+        home = r["home_team"] == team
+        pf, pa = (r["home_score"], r["away_score"]) if home else (r["away_score"], r["home_score"])
+        sp, tot = _num(r.get("spread_line")), _num(r.get("total_line"))
+        ats = ou = None
+        if sp is not None:
+            d = (pf - pa) - (sp if home else -sp)
+            ats = "W" if d > 0 else ("L" if d < 0 else "P")
+        if tot is not None:
+            ou = "O" if pf + pa > tot else ("U" if pf + pa < tot else "P")
+        rows.append({"week": int(r["week"]), "opp": r["away_team"] if home else r["home_team"], "home": home, "pf": int(pf), "pa": int(pa),
+                     "res": "W" if pf > pa else ("L" if pf < pa else "T"), "ats": ats, "ou": ou, "div": bool(_n(r.get("div_game")))})
+    n = len(rows)
+    f = {"n": n, "rows": rows, "w": sum(1 for x in rows if x["res"] == "W"), "l": sum(1 for x in rows if x["res"] == "L"), "t": sum(1 for x in rows if x["res"] == "T")}
+    f["pf"], f["pa"] = sum(x["pf"] for x in rows), sum(x["pa"] for x in rows)
+    f["ppg"], f["papg"] = (f["pf"] / n, f["pa"] / n) if n else (0.0, 0.0)
+    f["pct"] = (f["w"] + 0.5 * f["t"]) / n if n else 0.0
+    st_n, st_t = 0, ""
+    for x in reversed(rows):
+        if st_t in ("", x["res"]):
+            st_t = x["res"]
+            st_n += 1
+        else:
+            break
+    f["streak_t"], f["streak_n"] = st_t, st_n
+    last = rows[-st_n:] if st_n else []
+    f["streak_ppg"] = sum(x["pf"] for x in last) / len(last) if last else 0.0
+    f["streak_papg"] = sum(x["pa"] for x in last) / len(last) if last else 0.0
+    l4 = rows[-4:]
+    f["l4"] = (sum(1 for x in l4 if x["res"] == "W"), sum(1 for x in l4 if x["res"] == "L"), len(l4))
+    f["l4_str"] = "-".join(x["res"] for x in l4)
+    for k, key in (("ats", "ats"), ("ou", "ou")):
+        vals = [x[key] for x in rows if x[key]]
+        f[k] = (vals.count("W" if k == "ats" else "O"), vals.count("L" if k == "ats" else "U"), vals.count("P"))
+    def split(sel):
+        sub = [x for x in rows if sel(x)]
+        return (sum(1 for x in sub if x["res"] == "W"), sum(1 for x in sub if x["res"] == "L"), sum(1 for x in sub if x["res"] == "T"))
+    f["home_rec"], f["away_rec"], f["div_rec"] = split(lambda x: x["home"]), split(lambda x: not x["home"]), split(lambda x: x["div"])
+    one = [x for x in rows if abs(x["pf"] - x["pa"]) <= 8]
+    f["one_score"] = (sum(1 for x in one if x["res"] == "W"), sum(1 for x in one if x["res"] == "L"))
+    return f
+
+
+def standings_table(sched, season, through_week):
+    """Record and rank of every team after `through_week`: division rank, games behind, and rank among the conference's wild-card hopefuls."""
+    s = sched[(sched["season"] == season) & (sched["week"] <= through_week) & sched["home_score"].notna() & sched["away_score"].notna()]
+    if "game_type" in s.columns:
+        s = s[s["game_type"] == "REG"]
+    rec = {t: [0, 0, 0, 0.0] for t in TEAM_DIV}
+    for r in s.itertuples(index=False):
+        for tm, pf, pa in ((r.home_team, r.home_score, r.away_score), (r.away_team, r.away_score, r.home_score)):
+            if tm in rec:
+                x = rec[tm]
+                x[0] += pf > pa
+                x[1] += pf < pa
+                x[2] += pf == pa
+                x[3] += pf - pa
+    df = pd.DataFrame([{"team": t, "w": int(v[0]), "l": int(v[1]), "t": int(v[2]), "pd": v[3]} for t, v in rec.items()])
+    df["g"] = df["w"] + df["l"] + df["t"]
+    df["pct"] = np.where(df["g"] > 0, (df["w"] + 0.5 * df["t"]) / df["g"].clip(lower=1), 0.0)
+    df["div"] = df["team"].map(TEAM_DIV)
+    df["conf"] = df["div"].str[:3]
+    df = df.sort_values(["div", "pct", "pd"], ascending=[True, False, False])
+    df["div_rank"] = df.groupby("div").cumcount() + 1
+    lead = df[df["div_rank"] == 1].set_index("div")
+    df["gb"] = [((lead.loc[d, "w"] - w) + (l - lead.loc[d, "l"])) / 2.0 for d, w, l in zip(df["div"], df["w"], df["l"])]
+    df["lead_alone"] = False
+    for d, g in df.groupby("div"):
+        g = g.sort_values(["pct", "pd"], ascending=False)
+        if len(g) > 1 and g.iloc[0]["pct"] > g.iloc[1]["pct"] + 1e-9:
+            df.loc[g.index[0], "lead_alone"] = True
+    nl = df[df["div_rank"] > 1].sort_values(["conf", "pct", "pd"], ascending=[True, False, False]).copy()
+    nl["wc_rank"] = nl.groupby("conf").cumcount() + 1
+    df["wc_rank"] = df["team"].map(dict(zip(nl["team"], nl["wc_rank"])))
+    df = df.set_index("team")
+    for c in ("AFC", "NFC"):
+        sub = df[(df["conf"] == c) & (df["wc_rank"] == 3)]
+        df.loc[df["conf"] == c, "wc3_w"] = float(sub["w"].iloc[0]) if len(sub) else 0.0
+        df.loc[df["conf"] == c, "wc3_l"] = float(sub["l"].iloc[0]) if len(sub) else 0.0
+    return df
+
+
+def position_label(st_, team):
+    """(kind, phrase) describing where a team sits in the playoff race. Kinds: lead, tied, wc, bubble, out, early."""
+    if team not in st_.index:
+        return "early", ""
+    r = st_.loc[team]
+    div = TEAM_DIV[team]
+    if r["g"] < 4:
+        return "early", ""
+    if r["div_rank"] == 1:
+        return ("lead", f"lead the {div}") if r["lead_alone"] else ("tied", f"are tied for first in the {div}")
+    if r["wc_rank"] <= 3:
+        return "wc", "hold a wild-card spot"
+    gap = ((r["wc3_w"] - r["w"]) + (r["l"] - r["wc3_l"])) / 2.0
+    gap_d = min(r["gb"], gap) if r["gb"] > 0 else gap
+    gtxt = "half a game" if abs(gap_d - 0.5) < 0.01 else (f"{gap_d:g} games" if gap_d != 1 else "a game")
+    if gap_d <= 1.5:
+        return "bubble", f"are {gtxt} out of a playoff spot"
+    return "out", f"are {gtxt} out of a playoff spot"
+
+
+@st.cache_data(show_spinner=False)
+def epa_tables(_pbp, season, week_lt, n_final):
+    """Offense and defense expected points added per play (overall, passing and rushing) for every team in games before `week_lt`, with ranks (1 = best)."""
+    if _pbp is None or "epa" not in _pbp.columns or "week" not in _pbp.columns:
+        return {}
+    d = _pbp[_pbp["play_type"].isin(["run", "pass"]) & _pbp["epa"].notna() & (pd.to_numeric(_pbp["week"], errors="coerce") < week_lt)]
+    if len(d) < 400:
+        return {}
+    out = {}
+    cols = {}
+    for nm, sub in (("all", d), ("pass", d[d["play_type"] == "pass"]), ("run", d[d["play_type"] == "run"])):
+        cols[f"off_{nm}"] = sub.groupby("posteam")["epa"].mean()
+        cols[f"def_{nm}"] = sub.groupby("defteam")["epa"].mean()
+    tbl = pd.DataFrame(cols).dropna()
+    ranks = pd.DataFrame({c: tbl[c].rank(ascending=c.startswith("def_"), method="min") for c in tbl.columns})
+    for t in tbl.index:
+        out[t] = {**{c: float(tbl.loc[t, c]) for c in tbl.columns}, **{"r_" + c: int(ranks.loc[t, c]) for c in tbl.columns}, "n_teams": int(len(tbl))}
+    return out
+
+
+def power_info(trend, team, week):
+    """(rank, rating) from the weekly power ratings after the last week before `week`."""
+    try:
+        if trend is None or not len(trend):
+            return None, None
+        t = trend[(trend["Week"] <= week - 1) & (trend["Team"] == team)].sort_values("Week")
+        if not len(t):
+            return None, None
+        r = t.iloc[-1]
+        return int(r["Rank"]), float(r["Rating"])
+    except Exception:
+        return None, None
+
+
+def _nm(names, pid, fallback=None):
+    for v in (names.get(pid), fallback):
+        if isinstance(v, str) and v:
+            return v
+    return None
+
+
+def season_leaders(pbp, names, posmap, team, week_lt):
+    """The passer, top runner, top receivers and top pass rusher for a team in games before `week_lt`."""
+    if pbp is None or "week" not in pbp.columns:
+        return {"qb": None, "rb": None, "wr": [], "dl": None, "passers": {}}
+    d = pbp[pd.to_numeric(pbp["week"], errors="coerce") < week_lt]
+    mine = d[d["posteam"] == team]
+    passes = mine[mine["play_type"] == "pass"]
+    passers = {}
+    for pid, g in passes.groupby("passer_player_id"):
+        att = _n(g["pass_attempt"].sum())
+        if att < 1:
+            continue
+        nm = _nm(names, pid, g["passer_player_name"].iloc[0])
+        if not nm:
+            continue
+        passers[nm] = {"att": int(att), "comp": int(_n(g["complete_pass"].sum())), "yds": int(_n(g["passing_yards"].sum())), "td": int(_n(g["pass_touchdown"].sum())),
+                       "int": int(_n(g["interception"].sum())), "pid": pid}
+    qb = max(passers.items(), key=lambda kv: kv[1]["att"]) if passers else None
+    qb_pid = qb[1]["pid"] if qb else None
+    runs = mine[mine["play_type"] == "run"]
+    rb = None
+    best = 0
+    for pid, g in runs.groupby("rusher_player_id"):
+        car = _n(g["rush_attempt"].sum())
+        yds = _n(g["rushing_yards"].sum())
+        if pid == qb_pid or car < 20:
+            continue
+        nm = _nm(names, pid, g["rusher_player_name"].iloc[0])
+        if nm and yds > best:
+            best = yds
+            rb = {"name": nm, "car": int(car), "yds": int(yds), "td": int(_n(g["rush_touchdown"].sum())), "pid": pid}
+    comp = passes[passes["complete_pass"] == 1]
+    wr = []
+    for pid, g in comp.groupby("receiver_player_id"):
+        nm = _nm(names, pid, g["receiver_player_name"].iloc[0])
+        if nm:
+            wr.append({"name": nm, "rec": int(len(g)), "yds": int(_n(g["receiving_yards"].sum())), "td": int(_n(g["pass_touchdown"].sum())), "pos": posmap.get(pid, ""), "pid": pid})
+    wr.sort(key=lambda x: -x["yds"])
+    dl = None
+    dm = d[(d["defteam"] == team) & (d["sack"] == 1)] if "sack" in d.columns else d.iloc[0:0]
+    if len(dm):
+        sk = {}
+        for col, wgt in (("sack_player_id", 1.0), ("half_sack_1_player_id", 0.5), ("half_sack_2_player_id", 0.5)):
+            if col in dm.columns:
+                for pid, k in dm[col].dropna().value_counts().items():
+                    sk[pid] = sk.get(pid, 0.0) + wgt * k
+        if sk:
+            pid, v = max(sk.items(), key=lambda kv: kv[1])
+            nm = _nm(names, pid)
+            if nm and v >= 3:
+                dl = {"name": nm, "sacks": v}
+    return {"qb": ({"name": qb[0], **qb[1]} if qb else None), "rb": rb, "wr": wr[:3], "dl": dl, "passers": passers}
+
+
+def _injury_list(inj_df, team, week):
+    """(posted, [(name, pos, status)]) for the most important players listed Out, Doubtful or Questionable, most severe first."""
+    try:
+        posted = bool(inj_df is not None and len(inj_df) and ((inj_df["week"] == week).any()))
+        m = inj_lookup(inj_df, team, week) if posted else {}
+    except Exception:
+        return False, []
+    sev = {"Out": 0, "Doubtful": 1, "Questionable": 2}
+    pri = {"QB": 0, "RB": 1, "WR": 2, "TE": 3, "T": 4, "OT": 4, "G": 5, "OG": 5, "C": 5, "OL": 5, "DE": 6, "DT": 6, "DL": 6, "LB": 7, "ILB": 7, "OLB": 7, "CB": 8, "S": 9, "FS": 9, "SS": 9, "DB": 9, "K": 10, "P": 11}
+    rows = [(v["name"], v["pos"], v["status"]) for v in m.values() if v["status"] in sev and v.get("name")]
+    rows.sort(key=lambda x: (sev[x[2]], pri.get(str(x[1]), 12), x[0]))
+    return posted, rows
+
+
+# ---- the preview writer -----------------------------------------------------------------------------
+def _lean(rank, n=32):
+    if rank is None:
+        return ""
+    if rank <= 6:
+        return "elite"
+    if rank <= 12:
+        return "good"
+    if rank <= 20:
+        return "middling"
+    if rank <= 26:
+        return "poor"
+    return "among the league's worst"
+
+
+def _line_phrase(rc_sp, home, away):
+    """'SEA -7' style text for a home-spread (positive = home favored)."""
+    if rc_sp is None:
+        return None
+    if abs(rc_sp) < 0.01:
+        return "pick'em"
+    return f"{home if rc_sp > 0 else away} -{abs(rc_sp):g}"
+
+
+def _matchup_sentence(seed, tabs_a, tabs_h, a, h):
+    """The most lopsided or most interesting offense-vs-defense pairing, as a sentence. Returns (sentence, edge_team or None)."""
+    if not tabs_a or not tabs_h:
+        return None, None
+    cands = []
+    for off_t, def_t, to, td in ((a, h, tabs_a, tabs_h), (h, a, tabs_h, tabs_a)):
+        for unit, uname in (("pass", "passing game"), ("run", "running game")):
+            ro, rd = to[f"r_off_{unit}"], td[f"r_def_{unit}"]
+            dname = "pass defense" if unit == "pass" else "run defense"
+            if ro <= 10 and rd >= 18:
+                cands.append((rd - ro, "mismatch", off_t, def_t, uname, dname, ro, rd))
+            elif ro <= 8 and rd <= 8:
+                cands.append((12 - max(ro, rd) + 6, "clash", off_t, def_t, uname, dname, ro, rd))
+            elif ro >= 22 and rd <= 10:
+                cands.append((ro - rd - 4, "stifle", off_t, def_t, uname, dname, ro, rd))
+    if not cands:
+        return None, None
+    sc, kind, o, dft, uname, dname, ro, rd = max(cands, key=lambda c: c[0])
+    on, dn = _nick(o), _nick(dft)
+    if kind == "mismatch":
+        s = _pv(seed, "mm", [f"The matchup to watch: the {on}' {uname} ranks {_ord(ro)} in expected points per play, and the {dn} sit {_ord(rd)} against it.",
+                             f"Look for the {on} to lean on their {uname} (No. {ro} in EPA per play) against a {dn} {dname} that ranks {_ord(rd)}.",
+                             f"The {dn}' {dname} is ranked {_ord(rd)} in EPA per play allowed, which is good news for a {on} {uname} that ranks {_ord(ro)}."])
+        return s, o
+    if kind == "clash":
+        s = _pv(seed, "mm", [f"Strength meets strength when the {on}' {uname} ({_ord(ro)} in EPA per play) faces the {dn}' {dname} ({_ord(rd)}).",
+                             f"The best test of the day: the {on}' {uname}, ranked {_ord(ro)}, against a {dn} {dname} ranked {_ord(rd)}."])
+        return s, None
+    s = _pv(seed, "mm", [f"The {on}' {uname} ranks only {_ord(ro)} in EPA per play, and the {dn}' {dname} ({_ord(rd)}) is not the opponent to fix that against.",
+                         f"The {dn}' {dname}, ranked {_ord(rd)}, should give the {on}' {uname} ({_ord(ro)}) all it can handle."])
+    return s, dft
+
+
+def _team_paragraph(seed, side, t, f, info, leaders, qb_now, home_flag):
+    """3-4 sentences about one team: form, identity, quarterback and one extra trend."""
+    nick = _nick(t)
+    out = []
+    n = f["n"]
+    rec = _rec(f["w"], f["l"], f["t"])
+    st_t, st_n = f["streak_t"], f["streak_n"]
+    k = f"{seed}|{t}"
+    if n == 0:
+        out.append(f"The {nick} have yet to play this season.")
+    elif st_t == "W" and st_n >= 3:
+        out.append(_pv(k, "f", [f"The {nick} have won {st_n} in a row, scoring {f['streak_ppg']:.1f} points and allowing {f['streak_papg']:.1f} per game over the run.",
+                                f"The {nick} arrive on a {st_n}-game winning streak, averaging {f['streak_ppg']:.1f} points over that stretch.",
+                                f"The {nick} have rolled off {st_n} straight wins ({f['streak_ppg']:.1f} points a game for, {f['streak_papg']:.1f} against)."]))
+    elif st_t == "L" and st_n >= 3:
+        out.append(_pv(k, "f", [f"The {nick} have lost {st_n} straight, giving up {f['streak_papg']:.1f} points a game during the skid.",
+                                f"The {nick} are mired in a {st_n}-game losing streak, scoring just {f['streak_ppg']:.1f} points a game over that span.",
+                                f"It has been a rough stretch for the {nick}: {st_n} losses in a row, outscored by an average of {f['streak_papg'] - f['streak_ppg']:.1f} points."]))
+    elif f["l4"][2] >= 3:
+        w4, l4, n4 = f["l4"]
+        out.append(_pv(k, "f", [f"The {nick} are {w4}-{l4} in their last {n4} games ({f['l4_str']}).",
+                                f"Over their last {n4}, the {nick} are {w4}-{l4}, and the results have come in this order: {f['l4_str'].replace('-', ', ')}.",
+                                f"The {nick} come in {w4}-{l4} over the past {n4} games."]))
+    else:
+        out.append(f"The {nick} are {rec} so far.")
+    if info:
+        ro, rd = info["r_off_all"], info["r_def_all"]
+        if n:
+            if ro <= 10 and rd <= 10:
+                out.append(_pv(k, "i", [f"They have been strong on both sides: the offense is {_ord(ro)} in expected points per play and the defense {_ord(rd)}.",
+                                        f"Both units rank in the top 10 in EPA per play (offense {_ord(ro)}, defense {_ord(rd)}), averaging {f['ppg']:.1f} points and allowing {f['papg']:.1f}."]))
+            elif ro <= 10 and rd >= 20:
+                out.append(_pv(k, "i", [f"The offense is the strength, ranking {_ord(ro)} in EPA per play and averaging {f['ppg']:.1f} points, while the defense ({_ord(rd)}) has given up {f['papg']:.1f} a game.",
+                                        f"Scoring has not been the problem ({f['ppg']:.1f} points a game, {_ord(ro)} in EPA per play); stopping people has, with the defense ranked {_ord(rd)}."]))
+            elif rd <= 10 and ro >= 20:
+                out.append(_pv(k, "i", [f"The defense carries the team, ranking {_ord(rd)} in EPA per play allowed ({f['papg']:.1f} points a game), while the offense sits {_ord(ro)}.",
+                                        f"Defense is the identity here: {_ord(rd)} in EPA per play allowed, against an offense ranked {_ord(ro)} that scores {f['ppg']:.1f} a game."]))
+            elif ro >= 22 and rd >= 22:
+                out.append(f"Nothing has come easily: the offense ranks {_ord(ro)} in EPA per play and the defense {_ord(rd)}.")
+            else:
+                better = "offense" if ro < rd else "defense"
+                out.append(_pv(k, "i", [f"The {better} has been the steadier unit ({_ord(min(ro, rd))} in EPA per play), with the team scoring {f['ppg']:.1f} and allowing {f['papg']:.1f} per game.",
+                                        f"They average {f['ppg']:.1f} points and allow {f['papg']:.1f}; by EPA per play the offense ranks {_ord(ro)} and the defense {_ord(rd)}."]))
+    elif n:
+        out.append(f"They are scoring {f['ppg']:.1f} points a game and allowing {f['papg']:.1f}.")
+    ql = leaders.get("passers", {}) if leaders else {}
+    qb_lead = leaders.get("qb") if leaders else None
+    if qb_now and qb_now in ql:
+        q = ql[qb_now]
+        cp = 100.0 * q["comp"] / max(q["att"], 1)
+        out.append(_pv(k, "q", [f"{qb_now} has completed {cp:.0f}% of his passes for {q['yds']:,} yards, {q['td']} touchdowns and {q['int']} interceptions.",
+                                f"{qb_now} is at {q['yds']:,} passing yards with {q['td']} touchdowns against {q['int']} picks ({cp:.0f}% completions)."]))
+    elif qb_now and qb_lead and qb_now != qb_lead["name"]:
+        out.append(f"{qb_now} is expected to start; {qb_lead['name']} has taken most of the snaps this season ({qb_lead['yds']:,} yards, {qb_lead['td']} touchdowns).")
+    elif qb_now:
+        out.append(f"{qb_now} is the expected starter at quarterback.")
+    elif qb_lead:
+        out.append(f"{qb_lead['name']} has thrown for {qb_lead['yds']:,} yards and {qb_lead['td']} touchdowns.")
+    aw, al, ap = f["ats"]
+    if aw + al >= 6 and (aw / max(aw + al, 1) >= 0.65 or aw / max(aw + al, 1) <= 0.35):
+        out.append(f"They have covered the spread in {aw} of {aw + al + ap} games this season.")
+    elif home_flag and f["home_rec"][0] + f["home_rec"][1] >= 4:
+        hw, hl, ht = f["home_rec"]
+        out.append(f"At home they are {_rec(hw, hl, ht)} this season.")
+    elif (not home_flag) and f["away_rec"][0] + f["away_rec"][1] >= 4:
+        hw, hl, ht = f["away_rec"]
+        out.append(f"On the road they are {_rec(hw, hl, ht)} this season.")
+    elif f["one_score"][0] + f["one_score"][1] >= 4:
+        out.append(f"They are {f['one_score'][0]}-{f['one_score'][1]} in games decided by a touchdown or less.")
+    return " ".join(out)
+
+
+def _series_sentence(sched, a, h, season, week):
+    try:
+        g = series_games(sched[~((sched["season"] == season) & (sched["week"] >= week))], a, h)
+    except Exception:
+        return ""
+    if g.empty:
+        return ""
+    sm = series_summary(g)
+    aw, hw = sm["a_w"], sm["b_w"]
+    last = g.iloc[-1]
+    who = last["home_team"] if last["home_score"] > last["away_score"] else (last["away_team"] if last["away_score"] > last["home_score"] else None)
+    sc = f"{int(max(last['home_score'], last['away_score']))}-{int(min(last['home_score'], last['away_score']))}"
+    meet = f"The last meeting came in {int(last['season'])}, when " + (f"the {_nick(who)} won {sc}." if who else f"the teams tied {sc}.")
+    tail = f"-{sm['t']}" if sm["t"] else ""
+    if aw == hw:
+        lead = f"The teams are even at {aw}-{hw}{tail} since {int(g['season'].min())}. "
+    else:
+        lead_t, w_, l_ = (a, aw, hw) if aw > hw else (h, hw, aw)
+        lead = f"The {_nick(lead_t)} lead the series {w_}-{l_}{tail} since {int(g['season'].min())}. "
+    return lead + meet
+
+
+def build_preview(g, pv):
+    """An ESPN-style preview of one game, from data only. `g` is the schedule row; `pv` carries everything the writer needs:
+    sched, season, week, pbp, names, posmap, trend, inj_df, standings (before the week), model {p_home, margin, total, qb_h, qb_a, rest}."""
+    sched, season, week = pv["sched"], int(pv["season"]), int(pv["week"])
+    h, a = g["home_team"], g["away_team"]
+    seed = f"{season}|{week}|{a}|{h}"
+    neutral = str(g.get("location", "")).lower() == "neutral"
+    playoff = str(g.get("game_type", "REG")) != "REG"
+    day, tm = _day_time(g)
+    stadium = str(g.get("stadium") or "")
+    fh, fa = team_form(sched, season, week, h), team_form(sched, season, week, a)
+    tabs = pv.get("epa") or {}
+    ih, ia = tabs.get(h), tabs.get(a)
+    st_ = pv.get("standings")
+    kh, ka = (position_label(st_, h), position_label(st_, a)) if st_ is not None and not playoff else (("early", ""), ("early", ""))
+    pr_h, pw_h = power_info(pv.get("trend"), h, week)
+    pr_a, pw_a = power_info(pv.get("trend"), a, week)
+    m = pv.get("model") or {}
+    sp, tot = _num(g.get("spread_line")), _num(g.get("total_line"))
+    same_div = TEAM_DIV.get(h) == TEAM_DIV.get(a)
+    contend_h, contend_a = (kh[0] in ("lead", "tied", "wc", "bubble")), (ka[0] in ("lead", "tied", "wc", "bubble"))
+    div_name = TEAM_DIV.get(h, "")
+    # ---- which story is this game? ----
+    story = "default"
+    if playoff:
+        story = "playoff"
+    elif same_div and (kh[0] in ("lead", "tied") or ka[0] in ("lead", "tied")):
+        story = "div_lead"
+    elif fh["pct"] >= 0.6 and fa["pct"] >= 0.6 and fh["n"] >= 6:
+        story = "heavy"
+    elif same_div:
+        story = "div"
+    elif fh["streak_t"] == "W" and fh["streak_n"] >= 4 or fa["streak_t"] == "W" and fa["streak_n"] >= 4:
+        story = "streak_w"
+    elif contend_h and contend_a and fh["n"] >= 6:
+        story = "bubble"
+    elif fh["streak_t"] == "L" and fh["streak_n"] >= 3 or fa["streak_t"] == "L" and fa["streak_n"] >= 3:
+        story = "streak_l"
+    elif m.get("p_home") is not None and abs(m["p_home"] - 0.5) >= 0.28:
+        story = "mismatch"
+    hn, an, hc, ac = _nick(h), _nick(a), _city(h), _city(a)
+    amb = h in ("LA", "LAC", "NYG", "NYJ")
+    if story == "div_lead":
+        head = _pv(seed, "h", [f"{div_name} showdown: {an} at {hn}", f"First place in the {div_name} is on the line as {an} visit {hn}" if not neutral else f"{an} and {hn} meet with {div_name} position at stake",
+                               f"{_cap(hn)} and {an} clash with the {div_name} race tightening"])
+    elif story == "heavy":
+        head = _pv(seed, "h", [f"Contenders collide: {an} at {hn}", f"Two winning teams meet as {an} visit {hc}", f"{_cap(an)} at {hn}: two of the league's better teams collide"])
+    elif story == "div":
+        head = _pv(seed, "h", [f"{div_name} rivals {an} and {hn} meet again", f"{_cap(an)} look for {div_name} bragging rights at {hn}", f"Familiar foes: {an} at {hn}"])
+    elif story == "streak_w":
+        sw_t = h if (fh["streak_t"] == "W" and fh["streak_n"] >= 4) else a
+        o_t = a if sw_t == h else h
+        n_ = (fh if sw_t == h else fa)["streak_n"]
+        head = _pv(seed, "h", [f"{_cap(_nick(sw_t))} try to stretch their win streak to {n_ + 1} against the {_nick(o_t)}", f"Can anyone stop the {_nick(sw_t)}? {_cap(_nick(o_t))} get their shot",
+                               f"{_cap(_nick(sw_t))}, winners of {n_} straight, face the {_nick(o_t)}"])
+    elif story == "bubble":
+        head = _pv(seed, "h", [f"Playoff hopes on the line as {an} visit {hn}", f"{_cap(an)}-{hn} could shape the playoff race", f"A game with real stakes: {an} at {hn}"])
+    elif story == "streak_l":
+        sl_t = h if (fh["streak_t"] == "L" and fh["streak_n"] >= 3) else a
+        o_t = a if sl_t == h else h
+        n_ = (fh if sl_t == h else fa)["streak_n"]
+        head = _pv(seed, "h", [f"{_cap(_nick(sl_t))} try to snap a {n_}-game skid against the {_nick(o_t)}", f"The {_nick(sl_t)} need a win, and the {_nick(o_t)} are in the way",
+                               f"Losers of {n_} in a row, the {_nick(sl_t)} face the {_nick(o_t)}"])
+    elif story == "mismatch":
+        fav, dog = (h, a) if m["p_home"] > 0.5 else (a, h)
+        head = _pv(seed, "h", [f"The {_nick(fav)} are heavy favorites against the {_nick(dog)}", f"Can the {_nick(dog)} pull the upset on the {_nick(fav)}?", f"{_cap(_nick(fav))} look to take care of business against {_nick(dog)}"])
+    elif story == "playoff":
+        head = _pv(seed, "h", [f"{week_label(week)}: {an} at {hn}", f"{_cap(an)} and {hn} meet with a season on the line", f"Win or go home: {an} visit {hn}"])
+    else:
+        head = _pv(seed, "h", [f"{_cap(an)} at {hn}: what to know", f"Preview: {an} visit {hn}", f"{_cap(hn)} host {an}: how the matchup looks"])
+    # ---- kicker label and dek ----
+    kick_bits = [week_label(week).upper()]
+    if same_div and not playoff:
+        kick_bits.append(f"{div_name} RIVALRY")
+    elif story == "heavy":
+        kick_bits.append("CONTENDERS")
+    elif story in ("bubble", "div_lead"):
+        kick_bits.append("PLAYOFF RACE")
+    elif story == "streak_w":
+        kick_bits.append("WIN STREAK")
+    elif story == "streak_l":
+        kick_bits.append("LOSING STREAK")
+    dek_bits = [b for b in (f"{day}, {tm}".strip(", ") if (day or tm) else "", stadium, _line_phrase(sp, h, a), (f"O/U {tot:g}" if tot is not None else "")) if b]
+    # ---- paragraph 1: the setup ----
+    loc = (f" at {stadium}" if stadium else "")
+    when = f" {day}" if day else ""
+    phrase = {"div_lead": f"a {div_name} game with first place in play", "div": f"a {div_name} rivalry game", "heavy": "a matchup of two teams with winning records",
+              "bubble": "a game with playoff stakes for both teams", "playoff": "a playoff game", "streak_w": "a game with momentum on the line",
+              "streak_l": "a game one side badly needs", "mismatch": "a game with a clear favorite"}.get(story, "an interconference game" if TEAM_DIV.get(h, "")[:3] != TEAM_DIV.get(a, "")[:3] else f"an {TEAM_DIV.get(h, '')[:3]} conference game")
+    if neutral:
+        s1 = _pv(seed, "p1", [f"The {an} and {hn} meet{when}{loc} in {phrase}.", f"{_cap(an)}-{hn} is set for{when}{loc}, {phrase}."])
+    else:
+        opts = [f"The {hn} host the {an}{when}{loc} in {phrase}.", f"The {an} travel to {hc}{when} to face the {hn}{loc} in {phrase}."]
+        if not amb:
+            opts.append(f"{_cap(hc)} welcomes the {an}{when}{loc} for {phrase}.")
+        s1 = _pv(seed, "p1", opts)
+    p1 = [s1]
+    if not playoff and fh["n"] >= 4 and fa["n"] >= 4:
+        if kh[1] and ka[1]:
+            bh, ba = f"{_nick(h)} ({_rec(fh['w'], fh['l'], fh['t'])}) {kh[1]}", f"{_nick(a)} ({_rec(fa['w'], fa['l'], fa['t'])}) {ka[1]}"
+            p1.append(_pv(seed, "p1b", [f"The {bh}, while the {ba}.", f"Entering the game, the {bh}; the {ba}."]))
+        else:
+            p1.append(f"The {hn} are {_rec(fh['w'], fh['l'], fh['t'])} and the {an} are {_rec(fa['w'], fa['l'], fa['t'])}" + (f"; the {_nick(h) if kh[1] else an} {kh[1] or ka[1]}." if (kh[1] or ka[1]) else "."))
+    if sp is not None:
+        if abs(sp) < 0.01:
+            p1.append(f"The line is a pick'em" + (f" with the total at {tot:g}." if tot is not None else "."))
+        else:
+            fav_t = h if sp > 0 else a
+            p1.append(_pv(seed, "line", [f"The {_nick(fav_t)} are {abs(sp):g}-point favorites" + (f" with the over/under at {tot:g}." if tot is not None else "."),
+                                         f"The {_nick(fav_t)} are favored by {abs(sp):g}" + (f" in a game with a total of {tot:g}." if tot is not None else "."),
+                                         f"Oddsmakers have the {_nick(fav_t)} {abs(sp):g} points better" + (f" and the total at {tot:g}." if tot is not None else ".")]))
+    elif m.get("p_home") is not None:
+        p1.append("No betting line has been posted yet.")
+    p1 = [s for s in p1 if s]
+    ser = _series_sentence(sched, a, h, season, week)
+    if ser:
+        p1.append(ser)
+    # ---- paragraphs 2 and 3: the teams ----
+    qb_h = m.get("qb_h") or (g.get("home_qb_name") if isinstance(g.get("home_qb_name"), str) else None)
+    qb_a = m.get("qb_a") or (g.get("away_qb_name") if isinstance(g.get("away_qb_name"), str) else None)
+    lh = season_leaders(pv.get("pbp"), pv["names"], pv["posmap"], h, week)
+    la = season_leaders(pv.get("pbp"), pv["names"], pv["posmap"], a, week)
+    pa_ = _team_paragraph(seed, "a", a, fa, ia, la, qb_a, False)
+    ph_ = _team_paragraph(seed, "h", h, fh, ih, lh, qb_h, True)
+    # ---- paragraph 4: matchup and conditions ----
+    p4 = []
+    ms, edge = _matchup_sentence(seed, ia, ih, a, h)
+    if ms:
+        p4.append(ms)
+    posted_h, inj_h = _injury_list(pv.get("inj_df"), h, week)
+    posted_a, inj_a = _injury_list(pv.get("inj_df"), a, week)
+    def inj_txt(t, rows):
+        outs = [f"{n_} ({p_})" if p_ else n_ for n_, p_, s_ in rows if s_ in ("Out", "Doubtful")][:3]
+        qs = [f"{n_} ({p_})" if p_ else n_ for n_, p_, s_ in rows if s_ == "Questionable"][:2]
+        verb = "is" if len(qs) == 1 else "are"
+        if outs and qs:
+            return [f"The {_nick(t)} are missing or likely without {_and(outs)}, and {_and(qs)} {verb} questionable."]
+        if outs:
+            return [f"The {_nick(t)} are missing or likely without {_and(outs)}."]
+        if qs:
+            return [f"{_cap(_and(qs))} {verb} questionable for the {_nick(t)}."]
+        return []
+    ib = inj_txt(a, inj_a) + inj_txt(h, inj_h)
+    if ib:
+        p4.append(" ".join(ib))
+    elif (posted_h or posted_a):
+        p4.append("Neither team lists a notable player as out or questionable.")
+    elif g.get("home_score") is None or pd.isna(g.get("home_score")):
+        p4.append("The injury report has not been posted yet, so lineups could still change the picture.")
+    roof = str(g.get("roof") or "").lower()
+    temp, wind = _num(g.get("temp")), _num(g.get("wind"))
+    if roof in ("dome", "closed"):
+        p4.append(f"The game is played indoors, so weather is not a factor.")
+    elif roof in ("outdoors", "open") and ((temp is not None and temp <= 38) or (wind is not None and wind >= 14)):
+        wb = " and ".join(([f"{temp:.0f} degrees"] if temp is not None and temp <= 38 else []) + ([f"{wind:.0f} mph wind"] if wind is not None and wind >= 14 else []))
+        p4.append(f"Expect {wb} outdoors, which tends to favor the running game and hurt the kickers.")
+    rh, ra = _n(g.get("home_rest")), _n(g.get("away_rest"))
+    rb = []
+    if 0 < rh <= 5 and 0 < ra <= 5:
+        rb.append(f"both teams are on a short week ({int(ra)} days of rest each)" if int(ra) == int(rh) else f"both teams are on a short week ({int(ra)} and {int(rh)} days of rest)")
+    else:
+        for t_, r_ in ((h, rh), (a, ra)):
+            if r_ >= 10:
+                rb.append(f"the {_nick(t_)} are coming off a bye")
+            elif 0 < r_ <= 5:
+                rb.append(f"the {_nick(t_)} are on a short week ({int(r_)} days of rest)")
+    if m.get("rest"):
+        p4.append(f"Rest and travel: {m['rest']}.")
+    elif rb:
+        p4.append(_cap(_and(rb)) + ".")
+    # ---- paragraph 5: the model ----
+    p5 = []
+    if m.get("p_home") is not None:
+        ph = m["p_home"]
+        fav_t, pf = (h, ph) if ph >= 0.5 else (a, 1 - ph)
+        dog_t = a if fav_t == h else h
+        word = "slim" if pf < 0.55 else ("solid" if pf < 0.7 else ("strong" if pf < 0.85 else "overwhelming"))
+        tot_m = m.get("total")
+        mg = m.get("margin")
+        score = ""
+        if tot_m is not None and mg is not None:
+            sh, sa = (tot_m + mg) / 2, (tot_m - mg) / 2
+            fs, ds = (sh, sa) if fav_t == h else (sa, sh)
+            score = f", for a projected score of about {max(round(fs), round(ds))}-{min(round(fs), round(ds))}"
+        if pf < 0.53:
+            p5.append(_pv(seed, "m1", [f"The simulator sees a coin flip, giving the {_nick(fav_t)} {pf * 100:.0f}%{score}.", f"This is about as even as it gets: the simulator leans {_nick(fav_t)} at just {pf * 100:.0f}%{score}."]))
+        else:
+            p5.append(_pv(seed, "m1", [f"The simulator gives the {_nick(fav_t)} a {word} edge, {pf * 100:.0f}% to {(1 - pf) * 100:.0f}%{score}.",
+                                       f"Our simulator likes the {_nick(fav_t)} at {pf * 100:.0f}%{score}.",
+                                       f"The {_nick(fav_t)} win {pf * 100:.0f}% of the simulator's games{score}."]))
+        if sp is not None and mg is not None:
+            gap = mg - sp
+            if abs(gap) >= 1.5:
+                side = h if gap > 0 else a
+                line_for = sp if side == h else -sp
+                p5.append(_pv(seed, "m2", [f"That is {abs(gap):.1f} points more bullish on the {_nick(side)} than the market, so the model would take {side} {-line_for:+g}.",
+                                           f"The model is {abs(gap):.1f} points higher on the {_nick(side)} than the betting line ({side} {-line_for:+g} is its lean against the spread)."]))
+            else:
+                p5.append("That is within a point or two of the betting line, so the model and the market agree on how good each team is.")
+        if tot is not None and m.get("total") is not None and abs(m["total"] - tot) >= 2.5:
+            p5.append(f"The simulator's total of {m['total']:.1f} points leans {'over' if m['total'] > tot else 'under'} the posted {tot:g}.")
+        mp = devig(_num(g.get("home_moneyline")), _num(g.get("away_moneyline")))
+        if mp is not None and abs(ph - mp) >= 0.15:
+            sd = h if ph > mp else a
+            ps_ = ph if sd == h else 1 - ph
+            pm_ = mp if sd == h else 1 - mp
+            p5.append(f"On the moneyline the two sides split: the model gives the {_nick(sd)} {ps_ * 100:.0f}% and the market only {pm_ * 100:.0f}%. Treat a gap that big as a reason to look closer, not as a bet by itself.")
+    # ---- players to watch ----
+    def watch(t, lead_, qb_now):
+        out = []
+        pm = lead_.get("passers", {}) if lead_ else {}
+        q = pm.get(qb_now) if qb_now else None
+        if q is None and lead_ and lead_.get("qb"):
+            q = lead_["qb"]
+            qb_now = lead_["qb"]["name"]
+        if q:
+            out.append({"name": qb_now, "pos": "QB", "line": f"{q['comp']}/{q['att']}, {q['yds']:,} yds, {q['td']} TD, {q['int']} INT"})
+        if lead_ and lead_.get("rb"):
+            r = lead_["rb"]
+            out.append({"name": r["name"], "pos": "RB", "line": f"{r['car']} car, {r['yds']} yds ({r['yds'] / max(r['car'], 1):.1f}/carry), {r['td']} TD"})
+        for w_ in (lead_ or {}).get("wr", [])[:1]:
+            out.append({"name": w_["name"], "pos": w_["pos"] or "WR", "line": f"{w_['rec']} rec, {w_['yds']} yds, {w_['td']} TD"})
+        if lead_ and lead_.get("dl"):
+            d_ = lead_["dl"]
+            out.append({"name": d_["name"], "pos": "DEF", "line": f"{d_['sacks']:g} sacks"})
+        return out
+    watch_a, watch_h = watch(a, la, qb_a), watch(h, lh, qb_h)
+    # ---- the side-by-side numbers ----
+    def val(t, f_, info, pr, key):
+        if key == "rec":
+            return _rec(f_["w"], f_["l"], f_["t"])
+        if key == "ppg":
+            return f"{f_['ppg']:.1f}" if f_["n"] else "-"
+        if key == "papg":
+            return f"{f_['papg']:.1f}" if f_["n"] else "-"
+        if key == "off":
+            return _ord(info["r_off_all"]) if info else "-"
+        if key == "def":
+            return _ord(info["r_def_all"]) if info else "-"
+        if key == "pow":
+            return _ord(pr) if pr else "-"
+        if key == "l4":
+            return f_["l4_str"] or "-"
+        if key == "ats":
+            return f"{f_['ats'][0]}-{f_['ats'][1]}" + (f"-{f_['ats'][2]}" if f_["ats"][2] else "") if (f_["ats"][0] + f_["ats"][1]) else "-"
+    compare = []
+    for lab, key in (("Record", "rec"), ("Points per game", "ppg"), ("Points allowed per game", "papg"), ("Offense (EPA per play)", "off"), ("Defense (EPA per play)", "def"),
+                     ("Power rank", "pow"), ("Last four games", "l4"), ("Against the spread", "ats")):
+        compare.append((lab, val(a, fa, ia, pr_a, key), val(h, fh, ih, pr_h, key)))
+    para = {"setup": " ".join(p1), "away": pa_, "home": ph_, "matchup": " ".join(p4), "pick": " ".join(p5)}
+    short = " ".join(p1[:2]) + ((" " + p5[0]) if p5 else "")
+    return {"headline": head, "kicker": " · ".join(kick_bits), "dek": " · ".join(dek_bits), "paras": para, "short": short, "compare": compare, "watch": {a: watch_a, h: watch_h},
+            "story": story, "away": a, "home": h}
+
+
+# =====================================================================
+# GAME CENTER (v15): deeper recaps written from the play-by-play
+# =====================================================================
+_QN = {1: "first", 2: "second", 3: "third", 4: "fourth", 5: "overtime"}
+
+
+def _clk(t):
+    s = str(t or "")
+    m_ = _re2.match(r"^0?(\d{1,2}):(\d{2})$", s)
+    if m_:
+        return f"{int(m_.group(1))}:{m_.group(2)}"
+    return s
+
+
+def _left(qn, clock):
+    """'with 6:12 left in the quarter' / 'on the first play of the fourth quarter'."""
+    if clock in ("15:00", "10:00"):
+        return f"on the first play of {'overtime' if qn == 5 else 'the ' + _QN.get(qn, 'next') + ' quarter'}"
+    tail = {1: "in the quarter", 2: "in the half", 3: "in the quarter", 4: "in the game", 5: "in overtime"}.get(qn, "")
+    return f"with {clock} left {tail}".strip() if clock else ""
+
+
+def _tds(n):
+    return "a touchdown" if n == 1 else f"{n} touchdowns"
+
+
+def _lastname(n):
+    return str(n or "").split(" ")[-1] if n else ""
+
+
+def _pname(names, pid, fallback=None):
+    v = names.get(pid)
+    if isinstance(v, str) and v:
+        return v
+    return fallback if isinstance(fallback, str) and fallback else None
+
+
+def _spotlabel(yl100, team_has_ball):
+    """'the opponent's 35' or 'their own 20' from yards-to-goal."""
+    try:
+        y = float(yl100)
+    except (TypeError, ValueError):
+        return ""
+    if math.isnan(y):
+        return ""
+    if y <= 50:
+        return f"the opponent's {max(int(round(y)), 1)}"
+    return f"their own {max(int(round(100 - y)), 1)}"
+
+
+# ---- scoring plays and quarter-by-quarter story -------------------------------------------------------
+def scoring_events(pg, names, home, away):
+    d = pg.reset_index(drop=True)
+    H = d["total_home_score"].ffill().fillna(0).to_numpy()
+    A = d["total_away_score"].ffill().fillna(0).to_numpy()
+    ev = []
+    ph = pa = 0
+    for i in range(len(d)):
+        h_, a_ = H[i], A[i]
+        if h_ == ph and a_ == pa:
+            continue
+        r = d.iloc[i]
+        dh, da = h_ - ph, a_ - pa
+        pt = str(r.get("play_type") or "")
+        if ev and ((pt == "extra_point") or (_n(r.get("two_point_attempt")) == 1 and abs(dh + da) <= 2)) and ev[-1]["td"] and not ev[-1].get("pat_done"):
+            ev[-1]["pat_done"] = True
+            ev[-1]["pat"] = int(dh + da)
+            ev[-1]["h_after"], ev[-1]["a_after"] = int(h_), int(a_)
+            ph, pa = h_, a_
+            continue
+        team = home if dh > 0 else away
+        e = {"i": i, "q": int(_n(r.get("qtr")) or 1), "clock": _clk(r.get("time")), "team": team, "pts": int(abs(dh) if dh else abs(da)), "h_before": int(ph), "a_before": int(pa),
+             "h_after": int(h_), "a_after": int(a_), "td": False, "kind": "other", "yds": 0, "who": None, "qb": None, "pid": None if pd.isna(r.get("play_id")) else int(r["play_id"]), "pt": pt}
+        yds = int(_n(r.get("yards_gained")))
+        e["yds"] = abs(yds)
+        if pt == "field_goal":
+            e["kind"] = "fg"
+            e["who"] = _pname(names, r.get("kicker_player_id"), r.get("kicker_player_name"))
+            e["yds"] = int(_n(r.get("kick_distance")))
+        elif _n(r.get("safety")) == 1 or (e["pts"] == 2 and pt in ("punt", "run", "pass") and _n(r.get("touchdown")) != 1):
+            e["kind"] = "safety"
+        elif _n(r.get("touchdown")) == 1 or e["pts"] >= 6:
+            e["td"] = True
+            tdt = str(r.get("td_team") or r.get("posteam") or "")
+            if tdt and tdt != str(r.get("posteam")) and pt in ("pass", "run", "punt", "kickoff", "field_goal"):
+                e["kind"] = "def_td"
+                e["how"] = "interception" if _n(r.get("interception")) == 1 else ("fumble" if (_n(r.get("fumble_lost")) == 1 or "FUMBLE" in str(r.get("desc") or "").upper()) else ("punt" if pt == "punt" else ("kickoff" if pt == "kickoff" else "turnover")))
+                e["who"] = _pname(names, r.get("td_player_id"), r.get("td_player_name"))
+                e["yds"] = int(abs(_n(r.get("return_yards"))) or abs(yds))
+            elif pt == "pass":
+                e["kind"] = "pass_td"
+                e["qb"] = _pname(names, r.get("passer_player_id"), r.get("passer_player_name"))
+                e["who"] = _pname(names, r.get("receiver_player_id"), r.get("receiver_player_name"))
+            elif pt == "run":
+                e["kind"] = "run_td"
+                e["who"] = _pname(names, r.get("rusher_player_id"), r.get("rusher_player_name"))
+            else:
+                e["kind"] = "def_td"
+                e["how"] = "turnover"
+                e["who"] = _pname(names, r.get("td_player_id"), r.get("td_player_name"))
+        ev.append(e)
+        ph, pa = h_, a_
+    return ev
+
+
+def _score_clause(e, home, away, seed):
+    """How the score changed, from the scoring team's point of view. Worded to avoid echoing the lead-in."""
+    t = e["team"]
+    mine_b, opp_b = (e["h_before"], e["a_before"]) if t == home else (e["a_before"], e["h_before"])
+    mine_a, opp_a = (e["h_after"], e["a_after"]) if t == home else (e["a_after"], e["h_after"])
+    b, a_ = mine_b - opp_b, mine_a - opp_a
+    hi, lo = max(mine_a, opp_a), min(mine_a, opp_a)
+    if mine_b == 0 and opp_b == 0:
+        return f"for a {hi}-{lo} lead"
+    if a_ == 0:
+        return _pv(seed, "sc1", [f"tying the game at {mine_a}", f"to knot it at {mine_a}"])
+    if b <= 0 < a_:
+        return _pv(seed, "sc2", [f"making it {hi}-{lo}", f"to make it {hi}-{lo}"])
+    if b > 0 and a_ > 0:
+        return _pv(seed, "sc3", [f"making it {hi}-{lo}", f"to make it {hi}-{lo}", f"for a {a_}-point cushion"])
+    return _pv(seed, "sc4", [f"making it {hi}-{lo}", f"to make it {hi}-{lo}", f"to get within {abs(a_)}" if abs(a_) > 1 else "to get within a point"])
+
+
+def _event_action(e, seed, names):
+    k = e["kind"]
+    who, qb, y = e.get("who"), e.get("qb"), e["yds"]
+    if k == "pass_td":
+        if qb and who:
+            return _pv(seed, "pt", [f"{qb} hit {who} for a {y}-yard touchdown", f"{qb} found {who} for a {y}-yard score", f"{qb} connected with {who} on a {y}-yard touchdown pass",
+                                    f"{qb} threw a {y}-yard touchdown to {who}"])
+        return f"a {y}-yard touchdown pass found the end zone"
+    if k == "run_td":
+        if who:
+            if y <= 2:
+                return _pv(seed, "rt", [f"{who} pushed in from {_pl(y, 'yard')} out", f"{who} powered in from the {y}", f"{who} scored on a {y}-yard run"])
+            return _pv(seed, "rt", [f"{who} broke free for a {y}-yard touchdown run", f"{who} ran {y} yards for a score", f"{who} scored on a {y}-yard run"])
+        return f"a {y}-yard run found the end zone"
+    if k == "def_td":
+        how = e.get("how", "turnover")
+        w = who or "a defender"
+        if how == "interception":
+            return f"{w} returned an interception {y} yards for a touchdown"
+        if how == "fumble":
+            return f"{w} returned a fumble {y} yards for a touchdown"
+        if how == "punt":
+            return f"{w} took a punt back {y} yards for a touchdown"
+        if how == "kickoff":
+            return f"{w} returned the kickoff {y} yards for a touchdown"
+        return f"{w} scored on a {y}-yard return"
+    if k == "fg":
+        if who:
+            return _pv(seed, "fg", [f"{who} kicked a {y}-yard field goal", f"{who} connected from {y} yards", f"{who} booted a {y}-yarder"])
+        return f"a {y}-yard field goal was good"
+    if k == "safety":
+        return "the defense forced a safety"
+    return "the team scored"
+
+
+def quarter_story(rc, events, drives, seed):
+    """One paragraph per period, built from the scoring plays and the drive results. Returns [(label, text)]."""
+    home, away = rc["home"], rc["away"]
+    qs = rc.get("quarters") or []
+    out = []
+    cum_h = cum_a = 0
+    seen = set()
+    used = set()
+
+    def li(slot, opts, key):
+        i = _zlib.crc32(f"{seed}|{key}|{slot}".encode()) % len(opts)
+        for k in range(len(opts)):
+            c = opts[(i + k) % len(opts)]
+            if c not in used:
+                used.add(c)
+                return c
+        return opts[i]
+    for qd in qs:
+        q = qd["q"]
+        qn = 5 if q == "OT" else int(q[1:])
+        evs = [e for e in events if e["q"] == qn]
+        sents = []
+        for j, e in enumerate(evs):
+            t = e["team"]
+            tn = _nick(t)
+            first_game = not seen and e is events[0]
+            seen.add(t)
+            mine_b, opp_b = (e["h_before"], e["a_before"]) if t == home else (e["a_before"], e["h_before"])
+            mine_a, opp_a = (e["h_after"], e["a_after"]) if t == home else (e["a_after"], e["h_after"])
+            lead_in = ""
+            key = f"{qn}{j}"
+            if first_game:
+                lead_in = li(0, [f"The {tn} struck first when ", f"The {tn} got on the board first when ", f"The {tn} opened the scoring when "], key)
+            elif mine_b - opp_b <= 0 < mine_a - opp_a:
+                lead_in = li(1, [f"The {tn} took the lead when ", f"The {tn} went in front when ", f"The {tn} moved ahead when "], key)
+            elif mine_a == opp_a:
+                lead_in = li(2, [f"The {tn} answered when ", f"The {tn} responded when ", f"The {tn} countered when "], key)
+            elif mine_b - opp_b > 0:
+                lead_in = li(3, [f"The {tn} added to the lead when ", f"The {tn} stretched the lead when ", f"The {tn} pulled further ahead when ", f"The {tn} widened the gap when "], key)
+            else:
+                lead_in = li(4, [f"The {tn} fought back when ", f"The {tn} got closer when ", f"The {tn} climbed back into it when ", f"The {tn} stayed in it when "], key)
+            act = _event_action(e, f"{seed}{j}", None)
+            clock = _left(qn, e["clock"])
+            if e["kind"] in ("safety", "def_td") and not lead_in:
+                lead_in = ""
+            if lead_in:
+                sents.append(f"{lead_in}{act} {clock}, {_score_clause(e, home, away, seed + str(j))}.".replace("  ", " ").replace(" ,", ","))
+            else:
+                sents.append(f"{_cap(act)} {clock}, {_score_clause(e, home, away, seed + str(j))}.".replace("  ", " ").replace(" ,", ","))
+            if e["td"] and e.get("pat") == 0 and e.get("pat_done") is None:
+                pass
+        # drive color: turnovers and failed fourth downs in the period
+        acts = {}
+        for d in drives or []:
+            if d["q"] == qn or (qn == 5 and d["q"] >= 5):
+                if d["res"] == "Interception":
+                    acts.setdefault("threw an interception", []).append(d["team"])
+                elif d["res"] == "Fumble lost":
+                    acts.setdefault("lost a fumble", []).append(d["team"])
+                elif d["res"] == "Turned over on downs":
+                    acts.setdefault("turned it over on downs", []).append(d["team"])
+        notes = []
+        per_team = {}
+        for act_, ts_ in acts.items():
+            ts_ = list(dict.fromkeys(ts_))
+            if len(ts_) == 2:
+                notes.append("both teams " + act_)
+            else:
+                per_team.setdefault(ts_[0], []).append(act_)
+        for t_, a_ in per_team.items():
+            notes.append(f"the {_nick(t_)} " + _and(a_))
+        if not evs:
+            nq = _QN.get(qn, "overtime")
+            base = _pv(f"{seed}{qn}", "ns", [f"Neither team scored in the {nq} quarter" if qn != 5 else "Neither team scored in overtime", f"The {nq} quarter passed without a point" if qn != 5 else "Overtime ended without a score"])
+            if notes:
+                base += "; " + _and(notes[:2])
+            sents.append(base + ".")
+        elif notes:
+            sents.append(_cap(_and(notes[:2])) + " along the way.")
+        cum_h += qd["h"]
+        cum_a += qd["a"]
+        state = ""
+        if qn in (1, 3) or qn == 2:
+            lead_t = home if cum_h > cum_a else (away if cum_a > cum_h else None)
+            sc = f"{max(cum_h, cum_a)}-{min(cum_h, cum_a)}"
+            when = {1: "After one quarter", 2: "At halftime", 3: "After three quarters"}[qn]
+            state = (f"{when}, the {_nick(lead_t)} led {sc}." if lead_t else (f"{when}, it was still scoreless." if cum_h == 0 else f"{when}, the game was tied {cum_h}-{cum_a}."))
+        label = {1: "First quarter", 2: "Second quarter", 3: "Third quarter", 4: "Fourth quarter", 5: "Overtime"}[qn]
+        out.append((label, " ".join(sents + ([state] if state else []))))
+    return out
+
+
+# ---- the turning point ------------------------------------------------------------------------------
+def turning_point(rc, pg):
+    sw = rc.get("swings") or []
+    if not sw:
+        return None
+    b = max(sw, key=lambda s: s["pts"])
+    row = None
+    if b.get("pid") is not None and "play_id" in pg.columns:
+        x = pg[pg["play_id"] == b["pid"]]
+        if len(x):
+            row = x.iloc[0]
+    team = b["team"]
+    home = rc["home"]
+    wp0 = wp1 = None
+    down_txt = ""
+    if row is not None:
+        h0, h1 = _n(row.get("home_wp")), _n(row.get("home_wp_post"))
+        wp0, wp1 = (h0, h1) if team == home else (1 - h0, 1 - h1)
+        dn, yd, yl = _n(row.get("down")), _n(row.get("ydstogo")), row.get("yardline_100")
+        po = str(row.get("posteam") or "")
+        if dn >= 1:
+            ords = {1: "first", 2: "second", 3: "third", 4: "fourth"}
+            spot = _spotlabel(yl, True)
+            down_txt = f"The {_nick(po)} faced {ords.get(int(dn), '')} and {int(yd)}" + (f" from {spot}" if spot else "")
+        hs_, as_ = int(_n(row.get("total_home_score"))), int(_n(row.get("total_away_score")))
+    q = b["q"]
+    when = f"in the {_QN.get(int(b['qn']), 'fourth')} quarter" if int(b["qn"]) <= 4 else "in overtime"
+    parts = [f"The game turned {when}, with {_clk(b['t'])} left."]
+    if down_txt:
+        parts.append(f"{down_txt}.")
+    parts.append(f"The play: {b['text']}")
+    if wp0 is not None:
+        parts.append(f"It moved the {_nick(team)}' win probability from {wp0 * 100:.0f}% to {wp1 * 100:.0f}%, a swing of {b['pts']:.0f} points.")
+    else:
+        parts.append(f"It was worth {b['pts']:.0f} points of win probability for the {_nick(team)}.")
+    return {"text": " ".join(parts), "pid": b.get("pid") if b.get("pt") in ("run", "pass", "punt", "field_goal", "extra_point", "qb_kneel", "qb_spike") else None, "team": team}
+
+
+# ---- players ------------------------------------------------------------------------------------------
+def _rating(att, comp, yds, td, it):
+    if att <= 0:
+        return None
+    a = max(0, min(2.375, (comp / att - 0.3) * 5))
+    b = max(0, min(2.375, (yds / att - 3) * 0.25))
+    c = max(0, min(2.375, td / att * 20))
+    d = max(0, min(2.375, 2.375 - it / att * 25))
+    return (a + b + c + d) / 6 * 100
+
+
+def player_paragraphs(rc, pg, names, posmap):
+    """For each team: quarterback, top runner, top receiver, kicker (if notable) and defensive standout. Returns {team: [sentences]}."""
+    out = {}
+    home, away = rc["home"], rc["away"]
+    for t in (rc["winner"] or away, home if (rc["winner"] or away) == away else away):
+        if t is None:
+            continue
+        o = pg[pg["posteam"] == t]
+        sents = []
+        pa = o[o["play_type"] == "pass"]
+        if len(pa):
+            top = pa.groupby("passer_player_id").size().sort_values(ascending=False)
+            if len(top):
+                pid = top.index[0]
+                g = pa[pa["passer_player_id"] == pid]
+                nm = _pname(names, pid, g["passer_player_name"].iloc[0])
+                att, comp = int(_n(g["pass_attempt"].sum())), int(_n(g["complete_pass"].sum()))
+                yds, td, it = int(_n(g["passing_yards"].sum())), int(_n(g["pass_touchdown"].sum())), int(_n(g["interception"].sum()))
+                sk = int(_n(g["sack"].sum()))
+                if nm and att >= 5:
+                    rating = _rating(att, comp, yds, td, it)
+                    tdt = _tds(td) if td else "no touchdowns"
+                    itx = ("an interception" if it == 1 else f"{it} interceptions") if it else "no interceptions"
+                    s = f"{nm} completed {comp} of {att} passes for {yds} yards, {tdt} and {itx}"
+                    if rating is not None:
+                        s += f" (passer rating {rating:.1f})"
+                    s += f", and was sacked {sk} time{'s' if sk != 1 else ''}." if sk else "."
+                    ru = o[(o["play_type"] == "run") & (o["rusher_player_id"] == pid)]
+                    ry = int(_n(ru["rushing_yards"].sum()))
+                    if len(ru) and (ry >= 30 or _n(ru["rush_touchdown"].sum()) > 0):
+                        s = s[:-1] + f"; he also ran for {ry} yards" + (f" and {_tds(int(_n(ru['rush_touchdown'].sum())))}" if _n(ru["rush_touchdown"].sum()) else "") + "."
+                    sents.append(s)
+        ru = o[o["play_type"] == "run"]
+        if len(ru):
+            best = None
+            for pid, g in ru.groupby("rusher_player_id"):
+                car, yds = int(_n(g["rush_attempt"].sum())), int(_n(g["rushing_yards"].sum()))
+                if posmap.get(pid) == "QB" or car < 5:
+                    continue
+                if best is None or yds > best[2]:
+                    best = (pid, car, yds, int(_n(g["rush_touchdown"].sum())), g["rusher_player_name"].iloc[0])
+            if best:
+                nm = _pname(names, best[0], best[4])
+                if nm:
+                    s = f"{nm} carried {best[1]} times for {best[2]} yards ({best[2] / max(best[1], 1):.1f} per carry)"
+                    s += f" and {_tds(best[3])}." if best[3] else "."
+                    sents.append(s)
+        if len(pa):
+            best = None
+            for pid, g in pa[pa["receiver_player_id"].notna()].groupby("receiver_player_id"):
+                tg = int(len(g))
+                comp = g[g["complete_pass"] == 1]
+                yds = int(_n(comp["receiving_yards"].sum()))
+                if best is None or yds > best[3]:
+                    best = (pid, tg, len(comp), yds, int(_n(comp["pass_touchdown"].sum())), g["receiver_player_name"].iloc[0])
+            if best and best[3] >= 25:
+                nm = _pname(names, best[0], best[5])
+                if nm:
+                    s = f"{nm} caught {best[2]} of {best[1]} targets for {best[3]} yards" + (f" and {_tds(best[4])}." if best[4] else ".")
+                    sents.append(s)
+        fg = o[o["play_type"] == "field_goal"]
+        if len(fg) >= 2 or (len(fg) and _n(fg["kick_distance"].max()) >= 50):
+            made = fg[fg["field_goal_result"] == "made"]
+            kid = fg["kicker_player_id"].dropna()
+            kn = _pname(names, kid.iloc[0], fg["kicker_player_name"].iloc[0]) if len(kid) else None
+            if kn:
+                lg = int(_n(made["kick_distance"].max())) if len(made) else 0
+                if len(fg) == 1:
+                    sents.append(f"{kn} {'made' if len(made) else 'missed'} a {int(_n(fg['kick_distance'].iloc[0]))}-yard field goal.")
+                else:
+                    sents.append(f"{kn} made {len(made)} of {len(fg)} field goals" + (f", with a long of {lg}." if lg >= 45 else "."))
+        # defense
+        dd = pg[pg["defteam"] == t]
+        sc = {}
+        def add(pid, nm, k, v):
+            x = sc.setdefault(pid, {"name": nm, "sk": 0.0, "int": 0, "ff": 0, "s": 0.0})
+            x[k] += v
+            x["s"] += {"sk": 2.0, "int": 3.0, "ff": 2.0}[k] * v
+        for col, wgt in (("sack_player_id", 1.0), ("half_sack_1_player_id", 0.5), ("half_sack_2_player_id", 0.5)):
+            if col in dd.columns:
+                for pid in dd[col].dropna():
+                    add(pid, None, "sk", wgt)
+        if "interception_player_id" in dd.columns:
+            for pid in dd["interception_player_id"].dropna():
+                add(pid, None, "int", 1)
+        if "forced_fumble_player_1_player_id" in dd.columns:
+            for pid in dd["forced_fumble_player_1_player_id"].dropna():
+                add(pid, None, "ff", 1)
+        if sc:
+            pid, x = max(sc.items(), key=lambda kv: kv[1]["s"])
+            nm = _pname(names, pid)
+            if nm and x["s"] >= 2:
+                bits = []
+                if x["sk"]:
+                    bits.append(f"{x['sk']:g} sack{'s' if x['sk'] != 1 else ''}")
+                if x["int"]:
+                    bits.append("an interception" if x["int"] == 1 else f"{int(x['int'])} interceptions")
+                if x["ff"]:
+                    bits.append("a forced fumble" if x["ff"] == 1 else f"{int(x['ff'])} forced fumbles")
+                sents.append(f"On defense, {nm} had {_and(bits)}.")
+        out[t] = sents
+    return out
+
+
+# ---- unit grades ------------------------------------------------------------------------------------
+_ST_TYPES = ("kickoff", "punt", "field_goal", "extra_point")
+
+
+def _unit_values(pg, team, opp):
+    """Offense pass/run EPA per play, defense pass/run EPA allowed per play and special-teams EPA for one team in one game."""
+    e = pg[pg["epa"].notna()] if "epa" in pg.columns else pg.iloc[0:0]
+    o = e[(e["posteam"] == team) & e["play_type"].isin(["run", "pass"])]
+    d = e[(e["defteam"] == team) & e["play_type"].isin(["run", "pass"])]
+    def mean_(x, pt):
+        x = x[x["play_type"] == pt]
+        return (float(x["epa"].mean()), int(len(x))) if len(x) >= 6 else (None, int(len(x)))
+    st1 = e[(e["posteam"] == team) & e["play_type"].isin(_ST_TYPES)]["epa"].sum()
+    st2 = e[(e["defteam"] == team) & e["play_type"].isin(["kickoff", "punt"])]["epa"].sum()
+    return {"off_pass": mean_(o, "pass")[0], "off_run": mean_(o, "run")[0], "def_pass": mean_(d, "pass")[0], "def_run": mean_(d, "run")[0], "st": float(st1 - st2)}
+
+
+@st.cache_data(show_spinner=False)
+def grade_dist(_pbp, season, n_final):
+    """Every team-game of the season so far, so a single game's efficiency can be ranked against all of them."""
+    if _pbp is None or "epa" not in _pbp.columns:
+        return None
+    d = _pbp[_pbp["epa"].notna() & _pbp["posteam"].notna() & _pbp["game_id"].notna()]
+    vals = {"off_pass": [], "off_run": [], "def_pass": [], "def_run": [], "st": []}
+    for gid, g in d.groupby("game_id"):
+        ts = [t for t in g["posteam"].dropna().unique() if t]
+        if len(ts) != 2:
+            continue
+        for t, o in ((ts[0], ts[1]), (ts[1], ts[0])):
+            u = _unit_values(g, t, o)
+            for k in vals:
+                if u[k] is not None:
+                    vals[k].append(u[k])
+    if min(len(v) for v in vals.values()) < 30:
+        return None
+    return {k: np.sort(np.asarray(v)) for k, v in vals.items()}
+
+
+def _pctl(arr, x, higher_better=True):
+    if x is None:
+        return None
+    p = float(np.searchsorted(arr, x, side="right")) / len(arr) * 100
+    return p if higher_better else 100 - p + (100.0 / len(arr))
+
+
+def _letter(p):
+    if p is None:
+        return "-"
+    for cut, l in ((93, "A+"), (85, "A"), (77, "A-"), (68, "B+"), (58, "B"), (48, "B-"), (38, "C+"), (28, "C"), (20, "C-"), (12, "D")):
+        if p >= cut:
+            return l
+    return "F"
+
+
+def unit_grades(rc, pg, dist):
+    """{team: [(unit, letter, percentile, detail)]}. A grade is the game's efficiency ranked against every team-game this season."""
+    if not dist:
+        return None
+    out = {}
+    home, away = rc["home"], rc["away"]
+    for t, o in ((away, home), (home, away)):
+        u = _unit_values(pg, t, o)
+        rows = []
+        for key, label, hib, unit_txt in (("off_pass", "Passing offense", True, "EPA per dropback"), ("off_run", "Rushing offense", True, "EPA per carry"),
+                                          ("def_pass", "Pass defense", False, "EPA allowed per dropback"), ("def_run", "Run defense", False, "EPA allowed per carry"),
+                                          ("st", "Special teams", True, "total EPA")):
+            v = u[key]
+            p = _pctl(dist[key], v, hib)
+            rows.append((label, _letter(p), p, (f"{v:+.2f} {unit_txt}" if v is not None else "too few plays")))
+        out[t] = rows
+    return out
+
+
+# ---- extended team stats ------------------------------------------------------------------------------
+def deep_stats(rc, pg):
+    home, away = rc["home"], rc["away"]
+    drives = rc.get("drives") or []
+    res = {}
+    for t in (away, home):
+        o = pg[(pg["posteam"] == t) & pg["play_type"].isin(["run", "pass"])]
+        pa, ru = o[o["play_type"] == "pass"], o[o["play_type"] == "run"]
+        mine = pg[pg["posteam"] == t]
+        pen = pg[(pg["penalty"] == 1) & (pg["penalty_team"] == t)] if "penalty_team" in pg.columns else pg.iloc[0:0]
+        dr = [d for d in drives if d["team"] == t]
+        rz = [d for d in dr if d["inside20"]]
+        y = pd.to_numeric(o["yards_gained"], errors="coerce").fillna(0)
+        big = int((((o["play_type"] == "run") & (y >= 10)) | ((o["play_type"] == "pass") & (pd.to_numeric(o["complete_pass"], errors="coerce").fillna(0) == 1) & (y >= 20))).sum())
+        top = sum(_mmss(d["top"]) for d in dr)
+        yds = _n(pd.to_numeric(o["yards_gained"], errors="coerce").sum())
+        sky = -_n(pd.to_numeric(pa[pa["sack"] == 1]["yards_gained"], errors="coerce").sum()) if "sack" in pa.columns else 0
+        f4c, f4f = int(_n(mine["fourth_down_converted"].sum())) if "fourth_down_converted" in mine.columns else 0, int(_n(mine["fourth_down_failed"].sum())) if "fourth_down_failed" in mine.columns else 0
+        res[t] = {"yds": yds, "plays": len(o), "ypp": yds / max(len(o), 1), "att": int(_n(pa["pass_attempt"].sum())), "comp": int(_n(pa["complete_pass"].sum())), "pyds": int(_n(pa["passing_yards"].sum())),
+                  "sacks": int(_n(pa["sack"].sum())), "sky": int(sky), "car": int(len(ru)), "ryds": int(_n(ru["rushing_yards"].sum())), "third": (int(_n(mine["third_down_converted"].sum())), int(_n(mine["third_down_converted"].sum()) + _n(mine["third_down_failed"].sum()))),
+                  "fourth": (f4c, f4c + f4f), "rz": (sum(1 for d in rz if d["res"] == "Touchdown"), len(rz)), "big": big, "to": int(_n(o["interception"].sum()) + _n(o["fumble_lost"].sum())),
+                  "pen": (int(len(pen)), int(_n(pen["penalty_yards"].sum()))), "top": top, "ppd": (sum(d["pts"] for d in dr) / len(dr)) if dr else 0.0, "drives": len(dr),
+                  "succ": (float(pd.to_numeric(o["success"], errors="coerce").mean()) if "success" in o.columns and len(o) else None), "epa": _epa(o)}
+    a, h = res[away], res[home]
+    def row(label, va, vh, fa, fh_, better=None):
+        w = None
+        if better is not None:
+            ka, kh = better(a), better(h)
+            if ka is not None and kh is not None and abs(ka - kh) > 1e-9:
+                w = "a" if ka > kh else "h"
+        return (label, fa(a), fh_(h), w)
+    rows = [
+        row("Total yards (net)", 0, 0, lambda x: f"{x['yds']:.0f}", lambda x: f"{x['yds']:.0f}", lambda x: x["yds"]),
+        row("Yards per play", 0, 0, lambda x: f"{x['ypp']:.1f}", lambda x: f"{x['ypp']:.1f}", lambda x: x["ypp"]),
+        row("Passing", 0, 0, lambda x: f"{x['comp']}/{x['att']}, {x['pyds']} yds", lambda x: f"{x['comp']}/{x['att']}, {x['pyds']} yds", lambda x: x["pyds"]),
+        row("Rushing", 0, 0, lambda x: f"{x['car']} for {x['ryds']} ({x['ryds'] / max(x['car'], 1):.1f})", lambda x: f"{x['car']} for {x['ryds']} ({x['ryds'] / max(x['car'], 1):.1f})", lambda x: x["ryds"]),
+        row("Sacks taken (yards lost)", 0, 0, lambda x: f"{x['sacks']} (-{x['sky']})", lambda x: f"{x['sacks']} (-{x['sky']})", lambda x: -x["sacks"]),
+        row("Third downs", 0, 0, lambda x: f"{x['third'][0]}/{x['third'][1]}", lambda x: f"{x['third'][0]}/{x['third'][1]}", lambda x: (x["third"][0] / x["third"][1]) if x["third"][1] else None),
+        row("Fourth downs", 0, 0, lambda x: f"{x['fourth'][0]}/{x['fourth'][1]}", lambda x: f"{x['fourth'][0]}/{x['fourth'][1]}"),
+        row("Red zone touchdowns", 0, 0, lambda x: f"{x['rz'][0]}/{x['rz'][1]}", lambda x: f"{x['rz'][0]}/{x['rz'][1]}", lambda x: (x["rz"][0] / x["rz"][1]) if x["rz"][1] else None),
+        row("Big plays (10+ run, 20+ catch)", 0, 0, lambda x: str(x["big"]), lambda x: str(x["big"]), lambda x: x["big"]),
+        row("Giveaways", 0, 0, lambda x: str(x["to"]), lambda x: str(x["to"]), lambda x: -x["to"]),
+        row("Penalties", 0, 0, lambda x: f"{x['pen'][0]}-{x['pen'][1]}", lambda x: f"{x['pen'][0]}-{x['pen'][1]}", lambda x: -x["pen"][1]),
+        row("Time of possession", 0, 0, lambda x: f"{x['top'] // 60}:{x['top'] % 60:02d}", lambda x: f"{x['top'] // 60}:{x['top'] % 60:02d}", lambda x: x["top"]),
+        row("Points per drive", 0, 0, lambda x: f"{x['ppd']:.2f}", lambda x: f"{x['ppd']:.2f}", lambda x: x["ppd"]),
+        row("Success rate", 0, 0, lambda x: f"{x['succ'] * 100:.0f}%" if x["succ"] is not None else "-", lambda x: f"{x['succ'] * 100:.0f}%" if x["succ"] is not None else "-", lambda x: x["succ"]),
+        row("EPA per play", 0, 0, lambda x: f"{x['epa']:+.2f}" if x["epa"] is not None else "-", lambda x: f"{x['epa']:+.2f}" if x["epa"] is not None else "-", lambda x: x["epa"]),
+    ]
+    return rows
+
+
+# ---- headline, lede, what it means, preview vs reality ----------------------------------------------------
+def recap_headline(rc, stars):
+    w = rc.get("winner")
+    home, away = rc["home"], rc["away"]
+    seed = f"{rc['season']}|{rc['week']}|{away}|{home}|rc"
+    hs, as_ = rc["hs"], rc["as"]
+    if w is None:
+        return f"{_cap(_nick(away))} and {_nick(home)} play to a {hs}-{as_} tie"
+    l = away if w == home else home
+    ws, ls = max(hs, as_), min(hs, as_)
+    m = ws - ls
+    W, L = _nick(w), _nick(l)
+    sc = f"{ws}-{ls}"
+    if rc.get("ot"):
+        return _pv(seed, "h", [f"{W} survive {L} {sc} in overtime", f"{W} outlast {L} {sc} in overtime", f"Overtime belongs to the {W}, who beat the {L} {sc}"])
+    if ls == 0:
+        return _pv(seed, "h", [f"{W} blank {L} {sc}", f"{W} shut out {L} {sc}"])
+    if rc.get("trailed_after_q3") and rc.get("max_deficit", 0) >= 7:
+        return _pv(seed, "h", [f"{W} rally from {rc['max_deficit']} down to beat {L} {sc}", f"{W} storm back to top {L} {sc}", f"Fourth-quarter comeback lifts {W} past {L} {sc}"])
+    if rc.get("upset"):
+        return _pv(seed, "h", [f"{W} stun {L} {sc}", f"Upset alert: {W} knock off {L} {sc}", f"{W} pull the upset, beating {L} {sc}"])
+    if m >= 21:
+        return _pv(seed, "h", [f"{W} rout {L} {sc}", f"{W} cruise past {L} {sc}", f"{W} dominate {L} {sc}"])
+    if ws + ls >= 58:
+        return _pv(seed, "h", [f"{W} win a shootout over {L}, {sc}", f"{W} outscore {L} {sc} in a high-scoring game"])
+    if m <= 3:
+        return _pv(seed, "h", [f"{W} hold off {L} {sc}", f"{W} edge {L} {sc}", f"{W} survive a close one against {L}, {sc}"])
+    if ws + ls <= 30:
+        return _pv(seed, "h", [f"{W} win a defensive slugfest, {sc} over {L}", f"{W} grind out a {sc} win over {L}"])
+    return _pv(seed, "h", [f"{W} beat {L} {sc}", f"{W} top {L} {sc}", f"{W} get past {L} {sc}", f"{W} defeat {L} {sc}"])
+
+
+def recap_lede(rc, lines, stars, meta):
+    """The opening paragraph: who won and where, what kind of game it was, how the lead moved, and who starred."""
+    parts = []
+    w = rc.get("winner")
+    stadium = meta.get("stadium") or ""
+    day = meta.get("day") or ""
+    seed = f"{rc['season']}|{rc['week']}|{rc['home']}|lede"
+    where = (f" {day}" if day else "") + (f" at {stadium}" if stadium else "")
+    if w is None:
+        parts.append(f"The {_nick(rc['away'])} and {_nick(rc['home'])} played to a {rc['as']}-{rc['hs']} tie{where}.")
+    else:
+        l = rc["away"] if w == rc["home"] else rc["home"]
+        ws, ls = max(rc["hs"], rc["as"]), min(rc["hs"], rc["as"])
+        verb = _pv(seed, "v", ["beat", "defeated", "got past", "topped"]) if ws - ls > 3 else _pv(seed, "v", ["edged", "held off", "outlasted", "squeaked past"])
+        parts.append(f"The {_nick(w)} {verb} the {_nick(l)} {ws}-{ls}{' in overtime' if rc['ot'] else ''}{where}.")
+        m, tot = ws - ls, ws + ls
+        tone = []
+        if m <= 3:
+            tone.append("a one-possession nail-biter")
+        elif m >= 21:
+            tone.append("a blowout")
+        elif m >= 14:
+            tone.append("a comfortable win")
+        if tot >= 55:
+            tone.append(f"a shootout with {tot} combined points")
+        elif tot <= 30:
+            tone.append(f"a defensive grind with only {tot} combined points")
+        if tone:
+            parts.append("It was " + " and ".join(tone) + ".")
+        if rc.get("has_pbp"):
+            if rc.get("never_trailed") and rc.get("max_lead", 0) >= 7:
+                parts.append(f"The {_nick(w)} never trailed" + (f" and led by as many as {rc['max_lead']}." if rc["max_lead"] >= 10 else "."))
+            elif rc.get("max_deficit", 0) >= 7:
+                parts.append(f"The {_nick(w)} came back from {rc['max_deficit']} down" + (" and trailed going into the fourth quarter." if rc.get("trailed_after_q3") else "."))
+            if rc.get("lead_changes", 0) >= 3:
+                parts.append(f"The lead changed hands {rc['lead_changes']} times.")
+            st_ = rc.get("stats", {})
+            if st_ and w in st_ and l in st_:
+                sw, sl = st_[w], st_[l]
+                if abs(sw["giveaways"] - sl["giveaways"]) >= 2:
+                    t_ = w if sw["giveaways"] < sl["giveaways"] else l
+                    parts.append(f"The {_nick(t_)} won the turnover battle, {min(sw['giveaways'], sl['giveaways'])} giveaway{'s' if min(sw['giveaways'], sl['giveaways']) != 1 else ''} to {max(sw['giveaways'], sl['giveaways'])}.")
+                elif abs(sw["yards"] - sl["yards"]) >= 75:
+                    big = w if sw["yards"] > sl["yards"] else l
+                    parts.append(f"The {_nick(big)} outgained their opponent {max(sw['yards'], sl['yards']):.0f} yards to {min(sw['yards'], sl['yards']):.0f}.")
+        if rc.get("weather"):
+            parts.append(f"The game was played in {rc['weather']}.")
+        if rc.get("upset"):
+            pw = (rc["mkt_p_home"] if w == rc["home"] else 1 - rc["mkt_p_home"]) * 100
+            parts.append(f"It was an upset: the betting market gave the {_nick(w)} only about {pw:.0f}% before kickoff.")
+    if stars:
+        s0 = stars[0]
+        parts.append(f"{s0['name']} led the way for the {_nick(s0['team'])}: {s0['line']}.")
+    return " ".join(p for p in parts if p)
+
+
+def what_it_means(rc, sched, season, week, st_before, st_after, odds, R, ctx_extra):
+    """Where each team stands now, how the playoff odds moved, and who is next."""
+    home, away = rc["home"], rc["away"]
+    sents = []
+    teams = [rc["winner"], (away if rc["winner"] == home else home)] if rc["winner"] else [away, home]
+    for t in teams:
+        if t is None or st_after is None or t not in st_after.index:
+            continue
+        r = st_after.loc[t]
+        kind, phrase = position_label(st_after, t)
+        rec = _rec(int(r["w"]), int(r["l"]), int(r["t"]))
+        verb = "improve to" if (rc["winner"] == t) else ("fall to" if rc["winner"] else "move to")
+        s = f"The {_nick(t)} {verb} {rec}" + (f" and {phrase}." if phrase else ".")
+        sents.append(s)
+    od = []
+    for t in teams:
+        if t and odds is not None and t in odds.index:
+            b, a = float(odds.loc[t, "playoffs_before"]), float(odds.loc[t, "playoffs_after"])
+            db, da = float(odds.loc[t, "division_before"]), float(odds.loc[t, "division_after"])
+            if abs(a - b) >= 1.0:
+                s = f"{_nick(t)}' playoff odds went from {b:.0f}% to {a:.0f}%"
+                if abs(da - db) >= 2.0 and TEAM_DIV.get(t):
+                    s += f", and their chance of winning the {TEAM_DIV[t]} from {db:.0f}% to {da:.0f}%"
+                od.append(s + ".")
+    nxt = []
+    for t in teams:
+        if t is None:
+            continue
+        g = sched[(sched["season"] == season) & (sched["week"] > week) & ((sched["home_team"] == t) | (sched["away_team"] == t))].sort_values("week")
+        if len(g):
+            r = g.iloc[0]
+            home_g = r["home_team"] == t
+            opp = r["away_team"] if home_g else r["home_team"]
+            txt = f"The {_nick(t)} next play {'the ' + _nick(opp) + ' at home' if home_g else 'at the ' + _nick(opp)} ({week_label(int(r['week']))})"
+            if R is not None and opp in R.get("off", {}) and t in R.get("off", {}):
+                try:
+                    p = _quick_p(R, r["home_team"], r["away_team"], str(r.get("location", "")).lower() == "neutral")
+                    pt = p if home_g else 1 - p
+                    txt += f", where the ratings give them {pt * 100:.0f}%"
+                except Exception:
+                    pass
+            nxt.append(txt + ".")
+    return sents, od, nxt
+
+
+def preview_vs_reality(rc, pg, tabs):
+    """What the model expected before kickoff, and which pre-game strengths showed up on the field."""
+    sents = []
+    home, away = rc["home"], rc["away"]
+    m = rc.get("model")
+    hs, as_ = rc["hs"], rc["as"]
+    if m:
+        fav = home if m["p_home"] >= 0.5 else away
+        pf = max(m["p_home"], 1 - m["p_home"])
+        act = hs - as_
+        right = (rc["winner"] == fav) if rc["winner"] else None
+        s = f"Before kickoff the model made the {_nick(fav)} {pf * 100:.0f}% favorites, projecting {_nick(home if m['pred_m'] >= 0 else away)} by {abs(m['pred_m']):.1f} and {m['pred_total']:.0f} total points."
+        if right is not None:
+            s += f" The result: {'it had the winner right' if right else 'it had the winner wrong'}, missing the final margin by {abs(act - m['pred_m']):.1f} points and the total by {abs(hs + as_ - m['pred_total']):.1f}."
+        sents.append(s)
+        if rc.get("spread") is not None:
+            em, el = abs(act - m["pred_m"]), abs(act - rc["spread"])
+            sents.append(f"On the margin the model was {'closer' if em < el else 'further off'} than the betting line ({em:.1f} points off vs {el:.1f}).")
+    if tabs and len(pg):
+        cands = []
+        for off_t, def_t in ((away, home), (home, away)):
+            o = pg[(pg["posteam"] == off_t) & pg["play_type"].isin(["run", "pass"])]
+            e = _epa(o)
+            if e is None or off_t not in tabs or def_t not in tabs:
+                continue
+            exp = tabs[off_t]["off_all"]
+            cands.append((abs(e - exp), off_t, def_t, e, exp, tabs[off_t]["r_off_all"], tabs[def_t]["r_def_all"]))
+        if cands:
+            _, o_t, d_t, e, exp, ro, rd = max(cands)
+            better = e > exp
+            sents.append(f"The {_nick(o_t)}' offense (ranked {_ord(ro)} in EPA per play coming in) produced {e:+.2f} per play against a {_nick(d_t)} defense ranked {_ord(rd)}, "
+                         f"{'above' if better else 'below'} its season average of {exp:+.2f}.")
+    return sents
+
+
+# ---- the extra pieces as HTML ---------------------------------------------------------------------------
+GRADE_CSS = """<style>
+.gc-hl{font-size:1.25rem;font-weight:800;line-height:1.25;margin:.6rem 0 .25rem}
+.gc-dek{font-size:.82rem;opacity:.75;margin:0 0 .5rem}
+.gc-kick{font-size:.7rem;letter-spacing:.08em;font-weight:700;opacity:.7;margin-top:.4rem}
+.gc-q b{display:block;font-size:.74rem;letter-spacing:.05em;text-transform:uppercase;opacity:.7;margin-top:.55rem}
+.gc-p{font-size:.95rem;line-height:1.55;margin:.25rem 0 .55rem}
+.gc-cmp{display:grid;grid-template-columns:1fr auto 1fr;gap:.2rem .7rem;align-items:center;font-size:.84rem;margin:.1rem 0}
+.gc-cmp b{text-align:center;opacity:.75;font-weight:600;font-size:.76rem}
+.gc-cmp span:first-child{text-align:right}
+.gc-cmp .gc-win{font-weight:800;color:#16a34a}
+.gc-watch{display:grid;grid-template-columns:1fr 1fr;gap:.6rem}
+@media (max-width:640px){.gc-watch{grid-template-columns:1fr}}
+.gc-wcard{border-radius:10px;padding:.5rem .7rem;background:rgba(148,163,184,.10);border-left:4px solid #64748b;font-size:.85rem}
+.gc-wcard div{margin:.15rem 0}
+.gc-wcard small{opacity:.7}
+.gc-gr{width:100%;border-collapse:collapse;font-size:.84rem;border:none !important;color:inherit}
+.gc-gr tr,.gc-gr th,.gc-gr td{background:transparent !important;border:none !important;border-bottom:1px solid rgba(255,255,255,.10) !important;color:inherit;padding:.3rem .4rem;text-align:center;vertical-align:middle}
+.gc-gr th{font-size:.72rem;text-transform:uppercase;letter-spacing:.04em;opacity:.7;font-weight:600}
+.gc-gr td:first-child{text-align:left;font-weight:600}
+.gc-gr small{display:block;opacity:.6;font-size:.7rem}
+.gc-g{display:inline-block;min-width:2.1rem;padding:.1rem .35rem;border-radius:7px;font-weight:800}
+.gc-gA{background:rgba(22,163,74,.22);color:#16a34a}.gc-gB{background:rgba(101,163,13,.2);color:#65a30d}.gc-gC{background:rgba(202,138,4,.2);color:#ca8a04}
+.gc-gD{background:rgba(234,88,12,.2);color:#ea580c}.gc-gF{background:rgba(220,38,38,.2);color:#dc2626}
+.gc-turn{border-left:4px solid #facc15;background:rgba(250,204,21,.07);padding:.5rem .75rem;border-radius:6px;font-size:.93rem;line-height:1.5}
+.gc-deciding{border-left:4px solid #22c55e;background:rgba(34,197,94,.07);padding:.45rem .75rem;border-radius:6px;font-size:.93rem;margin:.3rem 0}
+.gc-wrap{border-radius:14px;padding:.8rem 1rem;background:linear-gradient(120deg,#1e293b 0%,#0f172a 100%);color:#e2e8f0;margin:.3rem 0 .8rem}
+.gc-wrap h4{margin:.1rem 0 .4rem;font-size:1rem;color:#facc15}
+.gc-wrap div{font-size:.88rem;line-height:1.45;margin:.3rem 0}
+.gc-wrap b{color:#f8fafc}
+</style>"""
+
+
+def _gcls(letter):
+    return "gc-g" + (letter[:1] if letter[:1] in "ABCDF" else "C")
+
+
+def grades_html(rc, grades):
+    if not grades:
+        return ""
+    a, h = rc["away"], rc["home"]
+    esc = _html.escape
+    rows = []
+    for (la, ga, pa_, da), (lh, gh, ph, dh) in zip(grades[a], grades[h]):
+        def cell(g, p, d):
+            return f'<td><span class="gc-g {_gcls(g)}">{esc(g)}</span><small>{esc(d)}' + (f" · better than {p:.0f}% of team games" if p is not None else "") + "</small></td>"
+        rows.append(f"<tr><td>{esc(la)}</td>{cell(ga, pa_, da)}{cell(gh, ph, dh)}</tr>")
+    return ('<div class="rc-h">Unit grades</div><div class="rc-scroll"><table class="gc-gr"><tr><th></th>' + f"<th>{esc(a)}</th><th>{esc(h)}</th></tr>" + "".join(rows) + "</table></div>"
+            '<p class="rc-p rc-dim" style="font-size:.78rem">Each grade ranks this game\'s efficiency (expected points added per play) against every team performance so far this season: A means among the best, F among the worst. '
+            "Defense is graded on what it allowed.</p>")
+
+
+def deep_stats_html(rc, rows):
+    esc = _html.escape
+    body = []
+    for lab, va, vh, w in rows:
+        ca = ' class="gc-win"' if w == "a" else ""
+        ch = ' class="gc-win"' if w == "h" else ""
+        body.append(f'<div class="gc-cmp"><span{ca} style="text-align:right">{esc(va)}</span><b style="text-align:center">{esc(lab)}</b><span{ch} style="text-align:left">{esc(vh)}</span></div>')
+    return f'<div class="rc-h">Team stats · {esc(rc["away"])} left, {esc(rc["home"])} right</div>' + "".join(body) + '<p class="rc-p rc-dim" style="font-size:.78rem">The better number in each row is in green.</p>'
+
+
+# =====================================================================
+# GAME CENTER (v15): putting the pieces on the page
+# =====================================================================
+@st.cache_data(show_spinner=False)
+def odds_shift(_R, _sched, season, week, decay, alpha, version):
+    """Playoff and division odds for every team just before and just after a week's games, using the same ratings both times, so the change is purely the results."""
+    def blank(from_week):
+        m = _sched.copy()
+        mask = (m["season"] == season) & (m["week"] >= from_week)
+        m.loc[mask, ["home_score", "away_score"]] = np.nan
+        return m
+    out = {}
+    for tag, frm, k in (("before", week, 0), ("after", week + 1, 1)):
+        ss = sim_season(_R, blank(frm), season, 3000, 11, int(version) * 1000 + int(week) * 10 + k, decay, alpha)
+        for i, t in enumerate(ss["teams"]):
+            out.setdefault(t, {})[f"playoffs_{tag}"] = float(ss["stat"]["playoffs"][i]) * 100
+            out.setdefault(t, {})[f"division_{tag}"] = float(ss["stat"]["division"][i]) * 100
+    return pd.DataFrame.from_dict(out, orient="index")
+
+
+def recap_hero(rc):
+    """The score card: team colors, quarter-by-quarter table and how the final compared with the line."""
+    esc = _html.escape
+    home, away, hs, as_ = rc["home"], rc["away"], rc["hs"], rc["as"]
+    ca, ch = card_color(away), card_color(home)
+    wa, wh = ("", "rc-dim") if as_ > hs else (("rc-dim", "") if hs > as_ else ("", ""))
+    tag = ("Final / OT" if rc["ot"] else "Final")
+    top = [f'<div class="g7card g7hero" style="background:linear-gradient(100deg,{ca}d9 0%,#0f172a 46%,#0f172a 54%,{ch}d9 100%)">'
+           f'<div class="g7top"><span>{esc(tag)} · {esc(week_label(rc["week"]))}</span><span>{esc(rc["date"])}</span></div>'
+           f'<div class="g7row"><div class="g7team {wa}">{esc(away)}<div class="rc-score">{as_}</div></div><div class="g7at">@</div><div class="g7team r {wh}">{esc(home)}<div class="rc-score">{hs}</div></div></div>']
+    if rc.get("quarters"):
+        hd = "".join(f"<th>{esc(q['q'])}</th>" for q in rc["quarters"])
+        top.append(f'<table class="rc-q"><tr><th></th>{hd}<th>T</th></tr><tr><td>{esc(away)}</td>' + "".join(f"<td>{q['a']}</td>" for q in rc["quarters"]) + f"<td>{as_}</td></tr>"
+                   f'<tr><td>{esc(home)}</td>' + "".join(f"<td>{q['h']}</td>" for q in rc["quarters"]) + f"<td>{hs}</td></tr></table>")
+    lr = line_result(rc)
+    if lr:
+        top.append(f'<div class="g7sub">{esc(lr)}</div>')
+    top.append("</div>")
+    return "".join(top)
+
+
+def stars_html(stars):
+    if not stars:
+        return ""
+    esc = _html.escape
+    meds = ["#facc15", "#cbd5e1", "#f59e0b"]
+    return ('<div class="rc-h">Players of the game</div><div class="g7grid">' + "".join(
+        f'<div class="g7card" style="background:linear-gradient(120deg,{card_color(s["team"])}d9 0%,#0f172a 75%)"><div class="g7top"><span style="color:{meds[i]}">&#9733; STAR {i + 1}</span><span>{esc(s["team"])}</span></div>'
+        f'<div class="g7row"><div class="g7team" style="font-size:1.25rem">{esc(str(s["name"]))}</div></div><div class="g7sub">{esc(s["line"])}</div></div>' for i, s in enumerate(stars)) + "</div>")
+
+
+# ---- preview page ------------------------------------------------------------------------------------
+def preview_html(pvw, full):
+    esc = _html.escape
+    a, h = pvw["away"], pvw["home"]
+    out = [f'<div class="gc-kick">{esc(pvw["kicker"])}</div><div class="gc-hl">{esc(pvw["headline"])}</div>']
+    if pvw["dek"]:
+        out.append(f'<div class="gc-dek">{esc(pvw["dek"])}</div>')
+    if not full:
+        out.append(f'<p class="gc-p">{esc(pvw["short"])}</p>')
+        return "".join(out)
+    P = pvw["paras"]
+    if P["setup"]:
+        out.append(f'<p class="gc-p">{esc(P["setup"])}</p>')
+    for t, key in ((a, "away"), (h, "home")):
+        if P[key]:
+            out.append(f'<div class="rc-h">{esc(_city(t))} {esc(_nick(t))}</div><p class="gc-p">{esc(P[key])}</p>')
+    if P["matchup"]:
+        out.append(f'<div class="rc-h">Matchup and conditions</div><p class="gc-p">{esc(P["matchup"])}</p>')
+    if P["pick"]:
+        out.append(f'<div class="rc-h">What the simulator says</div><p class="gc-p">{esc(P["pick"])}</p>')
+    rows = "".join(f'<div class="gc-cmp"><span style="text-align:right">{esc(va)}</span><b style="text-align:center">{esc(lab)}</b><span style="text-align:left">{esc(vh)}</span></div>' for lab, va, vh in pvw["compare"])
+    out.append(f'<div class="rc-h">By the numbers · {esc(a)} left, {esc(h)} right</div>{rows}')
+    w = pvw["watch"]
+    cards = []
+    for t in (a, h):
+        if w.get(t):
+            lines = "".join(f'<div><b>{esc(x["name"])}</b> <small>{esc(x["pos"])}</small><br><small>{esc(x["line"])}</small></div>' for x in w[t])
+            cards.append(f'<div class="gc-wcard" style="border-left-color:{card_color(t)}"><div style="font-weight:800">{esc(_nick(t))}</div>{lines}</div>')
+    if cards:
+        out.append('<div class="rc-h">Players to watch (season numbers)</div><div class="gc-watch">' + "".join(cards) + "</div>")
+    return "".join(out)
+
+
+# ---- recap page --------------------------------------------------------------------------------------
+def deep_segments(rc, stars, lines, results, deep):
+    """The full recap as an ordered list of pieces. ('html', text), ('watch', play_id), ('charts', None) and ('swings', [(html, play_id)]) so the app can place buttons between them."""
+    esc = _html.escape
+    seg = [("html", recap_hero(rc))]
+    seg.append(("html", f'<div class="gc-hl">{esc(deep["headline"])}</div>' + (f'<div class="gc-dek">{esc(deep["dek"])}</div>' if deep.get("dek") else "") + f'<p class="gc-p">{esc(deep["lede"])}</p>'))
+    if not rc["has_pbp"]:
+        seg.append(("html", '<p class="rc-p rc-dim">Play-by-play for this game has not been published yet (it usually posts the next morning). The quarter-by-quarter story, player paragraphs, unit grades, '
+                            'extended stats and the replay will fill in then.</p>'))
+        seg.append(("html", bet_html(rc)))
+        if deep.get("pvr"):
+            seg.append(("html", '<div class="rc-h">Preview vs reality</div>' + "".join(f'<p class="gc-p">{esc(s)}</p>' for s in deep["pvr"])))
+        seg.append(("html", deep.get("means_html", "")))
+        if results:
+            seg.append(("html", '<div class="rc-h">Your results</div>' + "".join(f'<p class="rc-p">{esc(s)}</p>' for s in results)))
+        return seg
+    if deep.get("quarters"):
+        seg.append(("html", '<div class="rc-h">Quarter by quarter</div><div class="gc-q">' + "".join(f"<b>{esc(l)}</b><p class='gc-p'>{esc(t)}</p>" for l, t in deep["quarters"]) + "</div>"))
+    tp = deep.get("turn")
+    if tp:
+        seg.append(("html", f'<div class="rc-h">The turning point</div><div class="gc-turn">{esc(tp["text"])}</div>'))
+        if tp.get("pid") is not None:
+            seg.append(("watch", tp["pid"]))
+    if rc.get("why"):
+        seg.append(("html", f'<div class="rc-h">What decided it</div>' + f'<div class="gc-deciding"><b>{esc(rc["why"][0])}</b></div>' + ("<ul class=\"rc-why\">" + "".join(f"<li>{esc(s)}</li>" for s in rc["why"][1:]) + "</ul>" if len(rc["why"]) > 1 else "")))
+    svg = _wp_svg(rc)
+    if svg:
+        seg.append(("html", '<div class="rc-h">How the win chance moved</div>' + svg))
+    if deep.get("players"):
+        body = ""
+        for t, ss in deep["players"].items():
+            if ss:
+                body += f'<div class="rc-h">{esc(_nick(t))}</div><p class="gc-p">{esc(" ".join(ss))}</p>'
+        seg.append(("html", '<div class="rc-h" style="font-size:.9rem;opacity:1">The performances</div>' + body + stars_html(stars)))
+    elif stars:
+        seg.append(("html", stars_html(stars)))
+    if deep.get("grades_html"):
+        seg.append(("html", deep["grades_html"]))
+    if deep.get("stats_html"):
+        seg.append(("html", deep["stats_html"]))
+    seg.append(("html", bet_html(rc)))
+    if deep.get("pvr"):
+        seg.append(("html", '<div class="rc-h">Preview vs reality</div>' + "".join(f'<p class="gc-p">{esc(s)}</p>' for s in deep["pvr"])))
+    seg.append(("charts", None))
+    p = recap_parts(rc, [], [], [])
+    if p["swings"]:
+        seg.append(("swings", (p["swings_head"], p["swings"])))
+    dh = drives_html(rc)
+    if dh:
+        seg.append(("html", dh))
+    seg.append(("html", deep.get("means_html", "")))
+    if results:
+        seg.append(("html", '<div class="rc-h">Your results</div>' + "".join(f'<p class="rc-p">{esc(s)}</p>' for s in results)))
+    return seg
+
+
+def means_html(sents, odds_s, nxt):
+    esc = _html.escape
+    if not (sents or odds_s or nxt):
+        return ""
+    body = ""
+    if sents:
+        body += f'<p class="gc-p">{esc(" ".join(sents))}</p>'
+    if odds_s:
+        body += f'<p class="gc-p">{esc(" ".join(odds_s))}</p><p class="rc-p rc-dim" style="font-size:.78rem">Odds come from the season simulation with today\'s ratings; the "before" number replays the standings as if this week\'s games had not been played, so the change is just the results.</p>'
+    if nxt:
+        body += f'<p class="gc-p">{esc(" ".join(nxt))}</p>'
+    return '<div class="rc-h">What it means</div>' + body
+
+
+# ---- the weekly wrap-up --------------------------------------------------------------------------------
+def week_wrapup(items, week, partial=False):
+    """items: [{'rc': recap dict (with model attached), 'stars': [...]}]. Returns HTML or ''."""
+    esc = _html.escape
+    fin = [x for x in items if x["rc"]]
+    if not fin:
+        return ""
+    lines = []
+    tot_pts = sum(x["rc"]["hs"] + x["rc"]["as"] for x in fin)
+    mk = [x["rc"] for x in fin if x["rc"].get("mkt_p_home") is not None and x["rc"]["winner"]]
+    fav_w = sum(1 for r in mk if (r["mkt_p_home"] >= 0.5) == (r["winner"] == r["home"]))
+    summ = f"{_pl(len(fin), 'game')}, {tot_pts / len(fin):.1f} points per game"
+    if mk:
+        summ += f"; the betting favorite won {fav_w} of {len(mk)}"
+    lines.append(f"<div><b>This week:</b> {esc(summ)}.</div>")
+    ups = []
+    for r in mk:
+        wp = r["mkt_p_home"] if r["winner"] == r["home"] else 1 - r["mkt_p_home"]
+        if wp < 0.45:
+            ups.append((wp, r))
+    if ups:
+        wp, r = min(ups, key=lambda t: t[0])
+        l = r["away"] if r["winner"] == r["home"] else r["home"]
+        lines.append(f"<div><b>Upset of the week:</b> {esc(_nick(r['winner']))} beat the {esc(_nick(l))} {max(r['hs'], r['as'])}-{min(r['hs'], r['as'])}; the market gave them {wp * 100:.0f}%.</div>")
+    elif len(mk) >= 4:
+        lines.append("<div><b>Upset of the week:</b> none, since every winner with a posted line was the favorite or close to a coin flip.</div>")
+    best, best_sc = None, -1
+    for x in fin:
+        r = x["rc"]
+        if not r.get("has_pbp"):
+            continue
+        wpv = r.get("wp") or []
+        wp_total = sum(abs(wpv[i + 1] - wpv[i]) for i in range(len(wpv) - 1)) if len(wpv) > 2 else 0.0
+        m = abs(r["hs"] - r["as"])
+        sc = 2 * r.get("lead_changes", 0) + (4 if r["ot"] else 0) + (4 if m <= 3 else (2 if m <= 7 else 0)) + 1.5 * wp_total
+        if sc > best_sc:
+            best, best_sc = r, sc
+    if best:
+        why = []
+        if best["ot"]:
+            why.append("it went to overtime")
+        if abs(best["hs"] - best["as"]) <= 3:
+            why.append(f"it was decided by {abs(best['hs'] - best['as'])}")
+        if best.get("lead_changes", 0) >= 2:
+            why.append(f"the lead changed hands {best['lead_changes']} times")
+        lines.append(f"<div><b>Game of the week:</b> {esc(best['away'])} {best['as']} @ {esc(best['home'])} {best['hs']}" + (f" ({esc(', '.join(why))})" if why else "") + ".</div>")
+    stars = [(s["s"], s, x["rc"]) for x in fin for s in x["stars"][:1] if "s" in s]
+    if stars:
+        _, s, r = max(stars, key=lambda t: t[0])
+        lines.append(f"<div><b>Player of the week:</b> {esc(str(s['name']))} ({esc(s['team'])}): {esc(s['line'])}.</div>")
+    md = [x["rc"] for x in fin if x["rc"].get("model") and x["rc"]["winner"]]
+    if md:
+        right = [r for r in md if (r["model"]["p_home"] >= 0.5) == (r["winner"] == r["home"])]
+        lines.append(f"<div><b>The model:</b> {len(right)}-{len(md) - len(right)} picking winners.")
+        def conf(r):
+            return max(r["model"]["p_home"], 1 - r["model"]["p_home"])
+        ok = [r for r in right]
+        bad = [r for r in md if r not in right]
+        extra = ""
+        if ok:
+            r = max(ok, key=conf)
+            extra += f" Best call: the {esc(_nick(r['winner']))} at {conf(r) * 100:.0f}%."
+        if bad:
+            r = max(bad, key=conf)
+            fav = r["home"] if r["model"]["p_home"] >= 0.5 else r["away"]
+            extra += f" Worst miss: the {esc(_nick(fav))} at {conf(r) * 100:.0f}%, who lost {r['as'] if fav == r['away'] else r['hs']}-{r['hs'] if fav == r['away'] else r['as']}."
+        lines[-1] += extra + "</div>"
+    top = max(fin, key=lambda x: x["rc"]["hs"] + x["rc"]["as"])["rc"]
+    big = max(fin, key=lambda x: abs(x["rc"]["hs"] - x["rc"]["as"]))["rc"]
+    lines.append(f"<div><b>By the numbers:</b> most points, {esc(top['away'])} @ {esc(top['home'])} ({top['hs'] + top['as']}); biggest margin, "
+                 f"{esc(_nick(big['winner'] or big['home']))} by {abs(big['hs'] - big['as'])}.</div>")
+    return f'<div class="gc-wrap"><h4>{esc(week_label(week))} {"so far" if partial else "wrap-up"}</h4>' + "".join(lines) + "</div>"
+
+
+# =====================================================================
 # APP
 # =====================================================================
 sched, pl, seasons = load_data()
@@ -5847,7 +7538,9 @@ with st.container(key="matchbar"):
     mb3, mb4 = st.columns([1, 1])
     neutral = mb3.checkbox("Neutral site")
     run = mb4.button("▶ Simulate game", type="primary", key="run_btn")
-t_today, t_myteam, t_game, t_field, t_players, t_bets, t_week, t_recap, t_pickem, t_season, t_teams, t_setup = st.tabs(["Today", "My team", "Game", "Field", "Players", "Bets", "Week", "Recaps", "Pick'em", "Season", "Teams", "Setup"])
+t_today, t_myteam, t_game, t_field, t_players, t_bets, t_gc, t_pickem, t_season, t_teams, t_setup = st.tabs(["Today", "My team", "Game", "Field", "Players", "Bets", "Game Center", "Pick'em", "Season", "Teams", "Setup"])
+with t_gc:
+    gc_main, gc_tools = st.tabs(["Games", "Week table and tools"])
 with t_season:
     tab_season, tab_race, tab_riv = st.tabs(["Odds", "Race", "Rivalries"])
 with t_players:
@@ -5856,7 +7549,7 @@ with t_bets:
     tab_props, tab_slip, tab_sgp, tab_mybets, tab_bet, tab_track = st.tabs(["Props board", "Place a bet", "Parlay", "My bets", "Value finder", "Model picks"])
 with t_teams:
     tab_bt, tab_roster, tab_inj, tab_style, tab_ratings, tab_charts = st.tabs(["Backtest", "Rosters", "Injuries", "Team style", "Ratings", "Charts"])
-tab_game, tab_anim, tab_slate, tab_drives = t_game, t_field, t_week, tab_pbp
+tab_game, tab_anim, tab_slate, tab_drives = t_game, t_field, gc_tools, tab_pbp
 
 with t_setup:
     with st.expander("Keep my bets and picks permanently (one-time setup)", expanded=not _gh_cfg()):
@@ -6478,121 +8171,269 @@ with tab_riv:
                                                         "Decided by 7 or less %": st.column_config.NumberColumn(format="%.0f")})
 
 
-with t_recap:
-    st.markdown(RECAP_CSS, unsafe_allow_html=True)
-    st.caption("A recap for every finished game: the final score by quarter, a short written story, why the winner won, how the win chance moved, a betting recap against the market and the simulator, team stats, the biggest swing plays (each can be replayed), a drive-by-drive summary, players of the game, a picture you can share, and how your picks and bets did. The score appears as soon as the game is final; play-by-play details fill in once they are published, usually the next morning.")
-    _rs_opts = [latest, latest - 1]
-    rc_c1, rc_c2 = st.columns(2)
-    rc_season = rc_c1.selectbox("Season", _rs_opts, key="rc_season")
-    _fin = sched[(sched["season"] == rc_season) & sched["home_score"].notna() & sched["away_score"].notna()]
-    if _fin.empty:
-        st.info("No finished games yet this season.")
-    else:
-        _wk = sorted((int(w) for w in _fin["week"].unique()), reverse=True)
-        rc_week = rc_c2.selectbox("Week", _wk, format_func=week_label, key="rc_week")
-        _games = _fin[_fin["week"] == rc_week].sort_values(["gameday", "home_team"])
-        _pbp = load_recap_pbp(int(rc_season), int(len(_fin)))
-        _names = recap_names(pl, len(pl))
-        _preds = load_preds()
-        _pe = str(st.session_state.get("pe_name", "") or "").strip()
-        _picks = store_read(PICKEM_FILE, tuple(PICKEM_COLS), store_mode()) if _pe else None
-        _bets = load_bets(safe_profile(st.session_state.get("bet_profile", "me")))
-        _only = st.checkbox("Only upsets and close games (decided by 3 or fewer)", key="rc_only")
+with gc_main:
+    st.markdown(RECAP_CSS + GRADE_CSS, unsafe_allow_html=True)
+    st.caption("Every game of the week in one place: an ESPN-style preview before kickoff and a full recap after the final whistle. Your teams are listed first with the longest write-ups. "
+               "The app writes these itself from the data (records, efficiency stats, injuries, the simulator and the play-by-play), so there are no quotes or news in them.")
+    _gc1, _gc2, _gc3 = st.columns([1, 1, 1.5])
+    gc_season = _gc1.selectbox("Season", [latest, latest - 1], key="gc_season")
+    _gs = sched[sched["season"] == gc_season]
+    _wks = sorted(int(w) for w in _gs["week"].unique())
+    _open_gc = sorted(int(w) for w in _gs[_gs["home_score"].isna()]["week"].unique())
+    _defw = _open_gc[0] if _open_gc else _wks[-1]
+    gc_week = _gc2.selectbox("Week", _wks, index=(_wks.index(_defw) if _defw in _wks else len(_wks) - 1), format_func=week_label, key=f"gc_week_{gc_season}")
+    gc_len = _gc3.radio("Write-up length", ["Full", "Short"], horizontal=True, key="gc_len", help="Short is a few lines per game. Games with the teams you follow always get the full write-up.")
+    _follow = set(st.session_state.get("follow_teams") or []) | ({st.session_state.get("fav_team")} if st.session_state.get("fav_team") else set())
+    try:
+        _fin_all = _gs[_gs["home_score"].notna() & _gs["away_score"].notna()]
+        _nfin = int(len(_fin_all))
+        _wg = _gs[_gs["week"] == gc_week].copy()
+        _wg["_f"] = [0 if (r_["home_team"] in _follow or r_["away_team"] in _follow) else 1 for r_ in _wg.to_dict("records")]
+        _wg = _wg.sort_values(["_f", "gameday", "gametime", "home_team"])
+        _pbp_gc = load_recap_pbp(int(gc_season), _nfin)
+        _names_gc, _pos_gc = recap_names(pl, len(pl)), recap_pos(pl, len(pl))
+        _inj_gc = load_injuries(int(gc_season))
+        _trend_gc = power_trend(sched, gc_season, decay, alpha, version)
+        _stb, _sta = standings_table(sched, gc_season, gc_week - 1), standings_table(sched, gc_season, gc_week)
+        _epa_gc = epa_tables(_pbp_gc, int(gc_season), int(gc_week), _nfin)
         try:
-            _btm, _ = backtest(sched, decay, alpha, "cur" if int(rc_season) == int(latest) else "two", version)
+            _bt_gc, _ = backtest(sched, decay, alpha, "cur" if int(gc_season) == int(latest) else "two", version)
         except Exception:
-            _btm = None
-        _shown = 0
-        for _g in _games.to_dict("records"):
-            _gp = _pbp[_pbp["game_id"] == _g.get("game_id")] if _pbp is not None and "game_id" in _g else None
-            _rc = build_recap(_g, _gp)
-            if _only and not (_rc["upset"] or abs(_rc["hs"] - _rc["as"]) <= 3):
+            _bt_gc = None
+        _dist_gc = grade_dist(_pbp_gc, int(gc_season), _nfin) if _pbp_gc is not None else None
+        _slmap = {}
+        if _wg["home_score"].isna().any() and int(gc_season) == int(latest) and _ctx14 is not None:
+            with st.spinner("Simulating the week's unplayed games..."):
+                _slmap = {(r_["_home"], r_["_away"]): r_ for r_ in _ctx_slate(_ctx14, gc_week).to_dict("records")}
+        _odds_gc = None
+        if _wg["home_score"].notna().any():
+            try:
+                _odds_gc = odds_shift(R, sched, int(gc_season), int(gc_week), decay, alpha, version)
+            except Exception:
+                _odds_gc = None
+        _preds_gc = load_preds()
+        _pe_gc = str(st.session_state.get("pe_name", "") or "").strip()
+        _picks_gc = store_read(PICKEM_FILE, tuple(PICKEM_COLS), store_mode()) if _pe_gc else None
+        _bets_gc = load_bets(safe_profile(st.session_state.get("bet_profile", "me")))
+        _gcc = st.session_state.setdefault("gc15", {})
+        _gc_ok = True
+    except Exception as _e:
+        _gc_ok = False
+        st.error(f"The Game Center could not load this week: {_e}")
+
+    def _gc_entry(g):
+        key = (str(g.get("game_id")), _nfin, int(version), round(float(decay), 3), round(float(alpha), 2), int(bool(use_inj)), int(gc_week), int(bool(g.get("_slate_key", 0))))
+        if key in _gcc:
+            return _gcc[key]
+        h, a = g["home_team"], g["away_team"]
+        done = pd.notna(g["home_score"]) and pd.notna(g["away_score"])
+        ent = {"done": done, "rc": None, "stars": [], "lines": [], "deep": None, "deep_err": None}
+        mdl, rc, gp = None, None, None
+        if done:
+            gp = _pbp_gc[_pbp_gc["game_id"] == g["game_id"]] if (_pbp_gc is not None and "game_id" in g) else None
+            rc = build_recap(g, gp)
+            attach_model(rc, _bt_gc)
+            m_ = rc.get("model")
+            if m_:
+                mdl = {"p_home": m_["p_home"], "margin": m_["pred_m"], "total": m_["pred_total"]}
+            ent["rc"] = rc
+            ent["stars"] = _stars_pbp(gp, _names_gc, {h, a}) if rc["has_pbp"] else []
+            ent["lines"] = recap_lines(rc)
+        else:
+            r_ = _slmap.get((h, a))
+            if r_ is not None:
+                mdl = {"p_home": r_["_p_home"], "margin": r_["_sim_m"], "total": r_["_sim_t"], "qb_h": r_.get("_qb_h"), "qb_a": r_.get("_qb_a"), "rest": r_.get("Rest & travel") or ""}
+                ent["card"] = _card_from_row(r_)
+        pv_ = {"sched": sched, "season": int(gc_season), "week": int(gc_week), "pbp": _pbp_gc, "names": _names_gc, "posmap": _pos_gc, "trend": _trend_gc, "inj_df": _inj_gc,
+               "standings": _stb, "epa": _epa_gc, "model": mdl}
+        try:
+            ent["pvw"] = build_preview(g, pv_)
+        except Exception as e_:
+            ent["pvw"] = None
+            ent["pv_err"] = str(e_)
+        if done:
+            try:
+                seed_ = f"{gc_season}|{gc_week}|{a}|{h}"
+                day_ = ""
+                try:
+                    day_ = pd.to_datetime(g.get("gameday")).strftime("%A")
+                except Exception:
+                    pass
+                dp = {"headline": recap_headline(rc, ent["stars"]), "lede": recap_lede(rc, ent["lines"], ent["stars"], {"stadium": g.get("stadium"), "day": day_})}
+                if rc["has_pbp"]:
+                    ev_ = scoring_events(gp, _names_gc, h, a)
+                    dp["quarters"] = quarter_story(rc, ev_, rc.get("drives"), seed_) if rc.get("quarters") else []
+                    dp["turn"] = turning_point(rc, gp)
+                    dp["players"] = player_paragraphs(rc, gp, _names_gc, _pos_gc)
+                    gr_ = unit_grades(rc, gp, _dist_gc)
+                    dp["grades_html"] = grades_html(rc, gr_) if gr_ else ""
+                    dp["stats_html"] = deep_stats_html(rc, deep_stats(rc, gp))
+                    dp["pvr"] = preview_vs_reality(rc, gp, _epa_gc)
+                else:
+                    dp["pvr"] = preview_vs_reality(rc, pd.DataFrame(), _epa_gc)
+                try:
+                    s_, o_, n_ = what_it_means(rc, sched, int(gc_season), int(gc_week), _stb, _sta, _odds_gc, R, {})
+                    dp["means_html"] = means_html(s_, o_, n_)
+                except Exception:
+                    dp["means_html"] = ""
+                ent["deep"] = dp
+            except Exception as e_:
+                ent["deep_err"] = str(e_)
+        _gcc[key] = ent
+        for k_ in list(_gcc)[:-60]:
+            del _gcc[k_]
+        return ent
+
+    if _gc_ok:
+        _entries = []
+        for _g in _wg.to_dict("records"):
+            _g["_slate_key"] = 1 if (_g["home_team"], _g["away_team"]) in _slmap else 0
+            _entries.append((_g, _gc_entry(_g)))
+        _wu = week_wrapup([{"rc": e_["rc"], "stars": e_["stars"]} for _, e_ in _entries if e_["done"]], gc_week, partial=any(not e_["done"] for _, e_ in _entries))
+        if _wu:
+            st.markdown(_wu, unsafe_allow_html=True)
+        _only_gc = st.checkbox("Only upsets and close games (decided by 3 or fewer)", key="gc_only") if any(e_["done"] for _, e_ in _entries) else False
+        _shown_gc = 0
+        _last_f = None
+        for _k, (_g, _e) in enumerate(_entries):
+            _h, _a = _g["home_team"], _g["away_team"]
+            _fol = (_h in _follow) or (_a in _follow)
+            _rc = _e["rc"]
+            if _only_gc and _e["done"] and not (_rc["upset"] or abs(_rc["hs"] - _rc["as"]) <= 3):
                 continue
-            _pr = None
-            if _picks is not None and len(_picks):
-                _pr = _picks[(_picks["player"].astype(str) == _pe) & (pd.to_numeric(_picks["season"], errors="coerce") == _rc["season"]) & (pd.to_numeric(_picks["week"], errors="coerce") == _rc["week"])
-                             & (_picks["home"] == _rc["home"]) & (_picks["away"] == _rc["away"])]
-            _br = _bets[(_bets["season"] == _rc["season"]) & (_bets["week"] == _rc["week"]) & (_bets["home"] == _rc["home"]) & (_bets["away"] == _rc["away"])] if len(_bets) else None
-            _stars = _stars_pbp(_gp, _names, {_rc["home"], _rc["away"]}) if _rc["has_pbp"] else []
-            attach_model(_rc, _btm)
-            _tag = ("  ⚡ upset" if _rc["upset"] else "") + ("  (OT)" if _rc["ot"] else "")
+            if _fol != _last_f and _follow:
+                st.markdown("**Your teams**" if _fol else "**Other games**")
+                _last_f = _fol
             _wid = str(_g.get("game_id"))
             _watch = st.session_state.get("rc_watch") == _wid
             _share = st.session_state.get("rc_share") == _wid
-            _lines = recap_lines(_rc)
-            with st.expander(f"{_rc['away']} {_rc['as']} @ {_rc['home']} {_rc['hs']}  ·  Final{_tag}", expanded=(_shown == 0 or _watch or _share)):
-                if _rc["has_pbp"]:
-                    if _watch:
-                        if st.button("Close the replay", key=f"rc_close_{_wid}"):
-                            st.session_state["rc_watch"] = None
-                            st.session_state["rc_start"] = None
-                            st.rerun()
-                        _rh = build_replay_html(_g, _gp, _names, recap_pos(pl, len(pl)), jersey_numbers(ros_df, (_rc["home"], _rc["away"])), st.session_state.get("rc_start"))
-                        if _rh:
-                            st.caption("Every play below is a real play from this game: the real down and distance, yards, players, clock and win chance. The player positions are drawn by the simulator's animation, since free data has no tracking.")
-                            show_html(_rh, 1500)
-                        else:
-                            st.info("This game's plays could not be read.")
-                    elif st.button("▶ Watch this game on the field", key=f"rc_watch_{_wid}"):
-                        st.session_state["rc_watch"] = _wid
-                        st.session_state["rc_start"] = None
-                        st.rerun()
+            _full = _fol or gc_len == "Full"
+            _star = "★ " if _fol else ""
+            if _e["done"]:
+                _tag = ("  ⚡ upset" if _rc["upset"] else "") + ("  (OT)" if _rc["ot"] else "")
+                _title = f"{_star}{_a} {_rc['as']} @ {_h} {_rc['hs']}  ·  Final{_tag}"
+            else:
+                _dy, _tm = _day_time(_g)
+                _title = f"{_star}{_a} @ {_h}  ·  {_dy} {_tm}".strip() + "  ·  Preview"
+            with st.expander(_title, expanded=(_shown_gc == 0 or _fol or _watch or _share)):
+                _pvw = _e.get("pvw")
+                if _e["done"]:
+                    _t_rc, _t_pv = st.tabs(["Recap", "Preview"])
                 else:
-                    st.caption("The replay becomes available once the play-by-play is published (usually the next morning).")
-                _pt = recap_parts(_rc, _stars, _lines, your_results(_rc, _preds, _pr, _br))
-                st.markdown(_pt["top"], unsafe_allow_html=True)
-                if _rc["has_pbp"] and st.checkbox("Show game charts (expected points and drives)", key=f"rc_ch_{_wid}"):
-                    try:
-                        _ce = cum_epa_df(_gp, _rc["home"], _rc["away"])
-                        if _ce is not None:
-                            st.markdown('<div class="rc-h">Which offense was winning the game</div>', unsafe_allow_html=True)
-                            show_chart(cum_epa_chart(_ce, _rc["home"], _rc["away"]))
-                            st.caption("The running total of expected points added by each offense. The team whose line is higher was moving the ball better at that point, whatever the scoreboard said.")
-                        if _rc.get("drives"):
-                            st.markdown('<div class="rc-h">Yards on every drive</div>', unsafe_allow_html=True)
-                            for _tm in (_rc["away"], _rc["home"]):
-                                _dc = drive_chart(_rc["drives"], _tm)
-                                if _dc is not None:
-                                    show_chart(_dc)
-                            st.caption("Green = touchdown, light green = field goal, red = turnover or turned over on downs, grey = punt or end of half.")
-                    except Exception as _e:
-                        st.caption(f"The charts could not be drawn: {_e}")
-                if _pt["swings"]:
-                    st.markdown(_pt["swings_head"], unsafe_allow_html=True)
-                    for _k, (_card, _pid) in enumerate(_pt["swings"]):
-                        st.markdown(_card, unsafe_allow_html=True)
-                        if _pid is not None and st.button("▶ Watch this play", key=f"rc_sw_{_wid}_{_k}"):
-                            st.session_state["rc_watch"] = _wid
-                            st.session_state["rc_start"] = int(_pid)
-                            st.rerun()
-                if _pt["bottom"]:
-                    st.markdown(_pt["bottom"], unsafe_allow_html=True)
-                if _share:
-                    try:
-                        _png = share_png(_rc, _lines, _stars)
-                    except Exception:
-                        _png = None
-                    st.markdown('<div class="rc-h">Share this recap</div>', unsafe_allow_html=True)
-                    if _png:
-                        try:
-                            st.image(_png, width="stretch")
-                        except TypeError:
-                            st.image(_png, use_container_width=True)
-                        st.download_button("Download the picture", _png, file_name=f"recap_{_rc['away']}_at_{_rc['home']}_wk{_rc['week']}.png", mime="image/png", key=f"rc_dl_{_wid}")
-                        st.caption("On a phone you can also press and hold the picture to save or share it.")
+                    _t_pv, _t_rc = st.container(), None
+                with _t_pv:
+                    if _e.get("card"):
+                        st.markdown('<div class="g7grid">' + _e["card"] + "</div>", unsafe_allow_html=True)
+                    if _pvw:
+                        st.markdown(preview_html(_pvw, _full), unsafe_allow_html=True)
+                        st.caption("Written by the app from the data available before kickoff" + ("" if not _e["done"] else " (what the preview would have said before this game)") + ". The simulator's numbers come from team ratings, injuries and rest; the market knows things the model doesn't.")
                     else:
-                        st.info("The picture could not be made here, but the text below still works.")
-                    st.caption("Or copy this text (the copy button is at the top right of the box):")
-                    st.code(share_text(_rc, _lines, _stars), language=None)
-                    if st.button("Hide the share picture", key=f"rc_unshare_{_wid}"):
-                        st.session_state["rc_share"] = None
-                        st.rerun()
-                elif st.button("📤 Make a picture to share", key=f"rc_share_{_wid}"):
-                    st.session_state["rc_share"] = _wid
-                    st.rerun()
-            _shown += 1
-        if _shown == 0:
-            st.info("No upsets or close games that week.")
+                        st.info(f"The preview could not be written for this game ({_e.get('pv_err', 'no data')}).")
+                if _t_rc is not None:
+                    with _t_rc:
+                        _gp = _pbp_gc[_pbp_gc["game_id"] == _g.get("game_id")] if _pbp_gc is not None and "game_id" in _g else None
+                        _pr = None
+                        if _picks_gc is not None and len(_picks_gc):
+                            _pr = _picks_gc[(_picks_gc["player"].astype(str) == _pe_gc) & (pd.to_numeric(_picks_gc["season"], errors="coerce") == _rc["season"]) & (pd.to_numeric(_picks_gc["week"], errors="coerce") == _rc["week"])
+                                            & (_picks_gc["home"] == _rc["home"]) & (_picks_gc["away"] == _rc["away"])]
+                        _br = _bets_gc[(_bets_gc["season"] == _rc["season"]) & (_bets_gc["week"] == _rc["week"]) & (_bets_gc["home"] == _rc["home"]) & (_bets_gc["away"] == _rc["away"])] if len(_bets_gc) else None
+                        _res = your_results(_rc, _preds_gc, _pr, _br)
+                        if _rc["has_pbp"]:
+                            if _watch:
+                                if st.button("Close the replay", key=f"rc_close_{_wid}"):
+                                    st.session_state["rc_watch"] = None
+                                    st.session_state["rc_start"] = None
+                                    st.rerun()
+                                _rh = build_replay_html(_g, _gp, _names_gc, _pos_gc, jersey_numbers(ros_df, (_rc["home"], _rc["away"])), st.session_state.get("rc_start"))
+                                if _rh:
+                                    st.caption("Every play below is a real play from this game: the real down and distance, yards, players, clock and win chance. The player positions are drawn by the simulator's animation, since free data has no tracking.")
+                                    show_html(_rh, 1500)
+                                else:
+                                    st.info("This game's plays could not be read.")
+                            elif st.button("▶ Watch this game on the field", key=f"rc_watch_{_wid}"):
+                                st.session_state["rc_watch"] = _wid
+                                st.session_state["rc_start"] = None
+                                st.rerun()
+                        else:
+                            st.caption("The replay becomes available once the play-by-play is published (usually the next morning).")
+
+                        def _gc_charts():
+                            if _rc["has_pbp"] and st.checkbox("Show game charts (expected points and drives)", key=f"rc_ch_{_wid}"):
+                                try:
+                                    _ce = cum_epa_df(_gp, _rc["home"], _rc["away"])
+                                    if _ce is not None:
+                                        st.markdown('<div class="rc-h">Which offense was winning the game</div>', unsafe_allow_html=True)
+                                        show_chart(cum_epa_chart(_ce, _rc["home"], _rc["away"]))
+                                        st.caption("The running total of expected points added by each offense. The team whose line is higher was moving the ball better at that point, whatever the scoreboard said.")
+                                    if _rc.get("drives"):
+                                        st.markdown('<div class="rc-h">Yards on every drive</div>', unsafe_allow_html=True)
+                                        for _tm2 in (_rc["away"], _rc["home"]):
+                                            _dc = drive_chart(_rc["drives"], _tm2)
+                                            if _dc is not None:
+                                                show_chart(_dc)
+                                        st.caption("Green = touchdown, light green = field goal, red = turnover or turned over on downs, grey = punt or end of half.")
+                                except Exception as _e2:
+                                    st.caption(f"The charts could not be drawn: {_e2}")
+
+                        def _gc_swings(head, cards):
+                            st.markdown(head, unsafe_allow_html=True)
+                            for _kk, (_card, _pid) in enumerate(cards):
+                                st.markdown(_card, unsafe_allow_html=True)
+                                if _pid is not None and st.button("▶ Watch this play", key=f"rc_sw_{_wid}_{_kk}"):
+                                    st.session_state["rc_watch"] = _wid
+                                    st.session_state["rc_start"] = int(_pid)
+                                    st.rerun()
+                        if _full and _e.get("deep"):
+                            for _kind, _pl_ in deep_segments(_rc, _e["stars"], _e["lines"], _res, _e["deep"]):
+                                if _kind == "html":
+                                    if _pl_:
+                                        st.markdown(_pl_, unsafe_allow_html=True)
+                                elif _kind == "watch":
+                                    if st.button("▶ Watch the turning point", key=f"gc_tp_{_wid}"):
+                                        st.session_state["rc_watch"] = _wid
+                                        st.session_state["rc_start"] = int(_pl_)
+                                        st.rerun()
+                                elif _kind == "charts":
+                                    _gc_charts()
+                                elif _kind == "swings":
+                                    _gc_swings(*_pl_)
+                        else:
+                            if _full and _e.get("deep_err"):
+                                st.caption(f"The full write-up hit a problem, so this is the short version: {_e['deep_err']}")
+                            _pt = recap_parts(_rc, _e["stars"], _e["lines"], _res)
+                            st.markdown(_pt["top"], unsafe_allow_html=True)
+                            _gc_charts()
+                            if _pt["swings"]:
+                                _gc_swings(_pt["swings_head"], _pt["swings"])
+                            if _pt["bottom"]:
+                                st.markdown(_pt["bottom"], unsafe_allow_html=True)
+                        if _share:
+                            try:
+                                _png = share_png(_rc, _e["lines"], _e["stars"])
+                            except Exception:
+                                _png = None
+                            st.markdown('<div class="rc-h">Share this recap</div>', unsafe_allow_html=True)
+                            if _png:
+                                try:
+                                    st.image(_png, width="stretch")
+                                except TypeError:
+                                    st.image(_png, use_container_width=True)
+                                st.download_button("Download the picture", _png, file_name=f"recap_{_rc['away']}_at_{_rc['home']}_wk{_rc['week']}.png", mime="image/png", key=f"rc_dl_{_wid}")
+                                st.caption("On a phone you can also press and hold the picture to save or share it.")
+                            else:
+                                st.info("The picture could not be made here, but the text below still works.")
+                            st.caption("Or copy this text (the copy button is at the top right of the box):")
+                            st.code(share_text(_rc, _e["lines"], _e["stars"]), language=None)
+                            if st.button("Hide the share picture", key=f"rc_unshare_{_wid}"):
+                                st.session_state["rc_share"] = None
+                                st.rerun()
+                        elif st.button("📤 Make a picture to share", key=f"rc_share_{_wid}"):
+                            st.session_state["rc_share"] = _wid
+                            st.rerun()
+            _shown_gc += 1
+        if _shown_gc == 0:
+            st.info("No upsets or close games that week." if _only_gc else "No games found for this week.")
+
 
 with tab_track:
     st.caption("Save a week's slate picks before kickoff, and the tracker grades them against the real results as games finish: how often the simulator picked the winner, how good its percentages were, and its record against the spread and totals.")
