@@ -8126,8 +8126,8 @@ with tab_race:
         st.caption("Taken each morning by the daily robot, so they include moves from injuries, lineups and rest as well as results.")
         _pick = st.multiselect("Teams", sorted(_hist["team"].unique()), default=list(_hist.sort_values("super_bowl", ascending=False)["team"].drop_duplicates().head(5)), key="race_hist_teams")
         if _pick:
-            _pv = _hist[_hist["team"].isin(_pick)].pivot_table(index="date", columns="team", values="super_bowl")
-            st.line_chart(_pv)
+            _snap_piv = _hist[_hist["team"].isin(_pick)].pivot_table(index="date", columns="team", values="super_bowl")
+            st.line_chart(_snap_piv)
             st.caption("Chance to win the Super Bowl (%).")
 
 with tab_riv:
