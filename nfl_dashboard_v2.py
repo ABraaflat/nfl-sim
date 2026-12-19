@@ -2019,6 +2019,68 @@ function bpos(b, tm){
   const L = tr[tr.length - 1]; return [L.x1, L.y1, 0];
 }
 
+// ---------- real defenders (v17) ----------
+const DGRP = {DE: 'DL', DT: 'DL', NT: 'DL', DL: 'DL', LB: 'LB', ILB: 'LB', OLB: 'LB', MLB: 'LB', CB: 'CB', DB: 'CB', S: 'S', FS: 'S', SS: 'S'};
+const DPOS = {DE: 'Defensive end', DT: 'Defensive tackle', NT: 'Nose tackle', DL: 'Defensive lineman', LB: 'Linebacker', ILB: 'Inside linebacker', OLB: 'Outside linebacker', MLB: 'Middle linebacker', CB: 'Cornerback', DB: 'Defensive back', S: 'Safety', FS: 'Free safety', SS: 'Strong safety'};
+const DSLOTS = {DL: ['DL1', 'DL2', 'DL3', 'DL4'], LB: ['LB1', 'LB2', 'LB3'], CB: ['CB1', 'CB2'], S: ['S1', 'S2']};
+function lastN(n){ const w = String(n || '').trim().split(/\s+/).filter(x => !/^(jr\.?|sr\.?|ii|iii|iv|v)$/i.test(x)); return w.length ? w[w.length - 1] : String(n || ''); }
+function creditNames(p){
+  const k = p.dk; if (!k) return []; const out = []; const add = n => { if (n && out.indexOf(n) < 0) out.push(n); };
+  (k.tk || []).forEach(x => add(x[0])); (k.sk || []).forEach(x => add(x[0])); (k.tfl || []).forEach(add); (k.qbh || []).forEach(add); (k.pd || []).forEach(add); add(k.int); (k.ff || []).forEach(add);
+  return out;
+}
+function defNames(p){
+  const base = Object.assign({}, (G.dcast || {})[p.opp] || {}), cn = creditNames(p), used = new Set(cn);
+  cn.forEach(n => {
+    if (Object.values(base).indexOf(n) >= 0) return;
+    const g = DGRP[(G.dpos || {})[n]]; if (!g) return;
+    const sl = DSLOTS[g].find(s => !used.has(base[s])); if (sl) base[sl] = n;
+  });
+  return base;
+}
+function defAgg(upto){
+  const A = {};
+  for (let i = 0; i <= upto && i < NP; i++){
+    const p = P[i], k = p.dk; if (!k) continue;
+    const o = A[p.opp] = A[p.opp] || {}, g = n => o[n] = o[n] || [0, 0, 0, 0, 0, 0, 0, 0];
+    (k.tk || []).forEach(x => { const a = g(x[0]); a[0]++; if (x[1]) a[1]++; });
+    (k.sk || []).forEach(x => { g(x[0])[2] += x[1]; });
+    (k.tfl || []).forEach(n => g(n)[3]++); (k.qbh || []).forEach(n => g(n)[4]++); (k.pd || []).forEach(n => g(n)[5]++);
+    if (k.int) g(k.int)[6]++; (k.ff || []).forEach(n => g(n)[7]++);
+  }
+  return A;
+}
+const dScore = a => a[0] + 2 * a[2] + 2 * a[3] + a[4] + 2 * a[5] + 3 * a[6] + 2 * a[7];
+const num1 = x => String(Math.round(x * 10) / 10);
+function defLines(name, team, upto){
+  const a = (defAgg(upto)[team] || {})[name], out = [];
+  if (G.real){
+    if (!a) out.push('<span style="color:#8a93a3">No tackles or big plays yet this game</span>');
+    else {
+      const b = [];
+      if (a[0]) b.push(a[0] + ' tackle' + (a[0] > 1 ? 's' : '') + ' (' + a[1] + ' solo)'); if (a[2]) b.push(num1(a[2]) + ' sack' + (a[2] !== 1 ? 's' : '')); if (a[3]) b.push(a[3] + ' TFL');
+      if (a[4]) b.push(a[4] + ' QB hit' + (a[4] > 1 ? 's' : '')); if (a[5]) b.push(a[5] + ' PD'); if (a[6]) b.push(a[6] + ' INT'); if (a[7]) b.push(a[7] + ' forced fumble' + (a[7] > 1 ? 's' : ''));
+      out.push('This game: ' + (b.length ? b.join(', ') : 'no stats yet'));
+    }
+  }
+  const s = ((G.dstat || {})[team] || {})[name];
+  if (s){
+    const b = [(s[0] + s[1]) + ' tackles (' + s[0] + ' solo)'];
+    if (s[2]) b.push(num1(s[2]) + ' sacks'); if (s[3]) b.push(s[3] + ' TFL'); if (s[4]) b.push(s[4] + ' QB hits'); if (s[6]) b.push(s[6] + ' PD'); if (s[5]) b.push(s[5] + ' INT'); if (s[7]) b.push(s[7] + ' FF');
+    out.push((G.dlbl || 'Season') + ': ' + b.join(', '));
+  } else if (!G.real) out.push('<span style="color:#8a93a3">No season stats found for him</span>');
+  return out;
+}
+function defTable(upto){
+  const A = defAgg(upto); let rows = '';
+  [AWAY, HOME].forEach(tm => {
+    const o = A[tm] || {};
+    Object.keys(o).sort((x, y) => dScore(o[y]) - dScore(o[x])).slice(0, 3).forEach(n => { const a = o[n];
+      rows += '<tr><td style="color:' + lite(colOf(tm), .35) + ';font-weight:700;text-align:left">' + lastN(n) + ' <span style="color:#8a93a3;font-weight:400">' + tm + '</span></td><td>' + a[0] + '</td><td>' + num1(a[2]) + '</td><td>' + a[3] + '</td><td>' + a[5] + '</td><td>' + a[6] + '</td></tr>'; });
+  });
+  return rows ? '<table style="margin-top:6px"><tr><th style="text-align:left">Defense so far</th><th>Tkl</th><th>Sack</th><th>TFL</th><th>PD</th><th>INT</th></tr>' + rows + '</table>' : '';
+}
+
 function nameSlots(p){
   const ro = G.rost[p.team] || {qb: 'QB', rb: [], wr: [], te: [], pos: {}};
   const isQ = n => !!n && (n === ro.qb || (ro.qbs || []).indexOf(n) >= 0);
@@ -2046,10 +2108,11 @@ function formation(p, X0, d, kick){
   place('QB', nm.QB, back(4.6, c)); place('RB', nm.RB, back(5.6, c + 3.2));
   const def = {};
   const fwd = (k, y) => [X0 + d * k, y];
-  [-4.8, -1.6, 1.6, 4.8].forEach((dy, i) => { def['DL' + (i + 1)] = Ent('d', 'DL', 'Defensive line', ...fwd(1.2, c + dy)); });
-  [-7.5, 0, 7.5].forEach((dy, i) => { def['LB' + (i + 1)] = Ent('d', 'LB', 'Linebacker', ...fwd(4.6, c + dy)); });
-  def.CB1 = Ent('d', 'CB', 'Cornerback', ...fwd(6.5, 5.5)); def.CB2 = Ent('d', 'CB', 'Cornerback', ...fwd(6.5, FW - 5.5));
-  def.S1 = Ent('d', 'S', 'Safety', ...fwd(13, c - 9)); def.S2 = Ent('d', 'S', 'Safety', ...fwd(13, c + 9));
+  const dn = defNames(p), dE = (k, role, generic, x, y) => { const e = Ent('d', role, dn[k] || generic, x, y); e.named = !!dn[k]; def[k] = e; return e; };
+  [-4.8, -1.6, 1.6, 4.8].forEach((dy, i) => dE('DL' + (i + 1), 'DL', 'Defensive line', ...fwd(1.2, c + dy)));
+  [-7.5, 0, 7.5].forEach((dy, i) => dE('LB' + (i + 1), 'LB', 'Linebacker', ...fwd(4.6, c + dy)));
+  dE('CB1', 'CB', 'Cornerback', ...fwd(6.5, 5.5)); dE('CB2', 'CB', 'Cornerback', ...fwd(6.5, FW - 5.5));
+  dE('S1', 'S', 'Safety', ...fwd(13, c - 9)); dE('S2', 'S', 'Safety', ...fwd(13, c + 9));
   return {o, d: def, sl};
 }
 
@@ -2058,7 +2121,8 @@ function buildPlay(p){
   const off = p.team, d = off === HOME ? 1 : -1, ab = v => off === HOME ? v : 100 - v, c = CY, r = rs(p.i + 3);
   const X0 = ab(clamp(p.los, 0, 100)), X1 = ab(clamp(p.to, 0, 100));
   const F = formation(p, X0, d), O = F.o, D = F.d, sl = F.sl;
-  const ball = Ball(X0, c); const ev = {}; let T = 2600, tackle = null, route = null, carrier = null;
+  const DN = defNames(p), N2S = {}; Object.keys(DN).forEach(k => N2S[DN[k]] = k); const dEnt = n => (n && N2S[n]) ? D[N2S[n]] : null;
+  const ball = Ball(X0, c); const ev = {}; let T = 2600, tackle = null, route = null, carrier = null, pdPt = null;
   const snap = 450;
   const endZ = off === HOME ? 100 : 0;
   function lineWork(tEnd, push){ ['OL1', 'OL2', 'OL3', 'OL4', 'OL5', 'TE'].forEach(k => { const e = O[k]; go(e, snap, snap + 500, e.x0 + d * push, e.y0 + (r() - .5)); }); ['DL1', 'DL2', 'DL3', 'DL4'].forEach(k => { const e = D[k]; go(e, snap, snap + 500, e.x0 - d * push * .5, e.y0 + (r() - .5) * 1.2); }); }
@@ -2135,9 +2199,10 @@ function buildPlay(p){
         const over = d * (1 + r() * 3);
         bgo(ball, tRel, tCatch, xc + (r() < .5 ? over : -over * .7), yc + (r() - .5) * 4, 2 + Math.abs(air) * .12);
         const bp = bpos(ball, tCatch); bgo(ball, tCatch, tCatch + 450, bp[0] + d * 2, bp[1] + (r() - .5) * 2, .8);
-        T = tCatch + 1500; ev.dropT = tCatch;
+        T = tCatch + 1500; ev.dropT = tCatch; pdPt = {t: tCatch, x: xc, y: yc};
       } else {
-        ball.att[0].t1 = tRel; const D1 = D[dbs.main];
+        ball.att[0].t1 = tRel; const D1 = (p.dk && dEnt(p.dk.int)) || D[dbs.main];
+        if (D1 !== D[dbs.main]){ D1.tr = []; go(D1, snap, tCatch, xc + d * .7, yc); }
         bgo(ball, tRel, tCatch, xc + d * .7, yc, 2 + Math.abs(air) * .1); battach(ball, tCatch, tCatch + 2500, D1);
         const xr = p.pick6 ? (off === HOME ? 0 : 100) - d * 3 : xc - d * (6 + r() * 8);
         go(D1, tCatch, tCatch + clamp(Math.abs(xr - xc) * 60, 500, 2300), xr, clamp(yc + (r() - .5) * 14, 5, FW - 5));
@@ -2174,7 +2239,21 @@ function buildPlay(p){
   } else {  // kneel
     const qb = O.QB; bgo(ball, snap, snap + 200, qb.x0, qb.y0, 0); battach(ball, snap + 200, snap + 1500, qb); go(qb, snap + 200, snap + 700, X0 - d * 4.2, c); ev.kneel = snap + 700; carrier = qb; T = 1900;
   }
-  return {p, d, X0, X1, O, D, ball, T, tackle, route, ev, carrier, endZ};
+  // the players the play-by-play credits: send them to the ball and tag them
+  const dchips = [];
+  if (p.dk){
+    const pt = tackle;
+    const hit = (ty === 'sack' ? (p.dk.sk || []) : (p.dk.tk || []));
+    if (pt) hit.slice(0, 3).forEach((h, i) => {
+      const e = dEnt(h[0]); if (!e) return;
+      e.tr = []; go(e, snap + 250 + i * 40, pt.t, pt.x + d * (.6 + i * .5), pt.y + (i === 0 ? .3 : (i % 2 ? 1.4 : -1.4)));
+      if (i < 2) dchips.push({e, t: pt.t, row: i, txt: ty === 'sack' ? (h[1] < 1 ? 'HALF SACK' : 'SACK') : (h[1] ? 'TKL' : 'AST')});
+    });
+    if (ty === 'inc' && pdPt) (p.dk.pd || []).slice(0, 1).forEach(n => { const e = dEnt(n); if (!e) return; e.tr = []; go(e, snap, pdPt.t, pdPt.x + d * 1.2, pdPt.y + 1.2); dchips.push({e, t: pdPt.t, txt: 'PD'}); });
+    if (ty === 'int' && p.dk.int){ const e = dEnt(p.dk.int); if (e) dchips.push({e, t: ev.turnover || 1500, txt: 'INT'}); }
+    (p.dk.ff || []).slice(0, 1).forEach(n => { const e = dEnt(n); if (e) dchips.push({e, t: pt ? pt.t : T * .4, txt: 'FF'}); });
+  }
+  return {p, d, X0, X1, O, D, ball, T, tackle, route, ev, carrier, endZ, dchips};
 }
 const allEnts = () => Object.values(cur.O).concat(Object.values(cur.D));
 
@@ -2211,8 +2290,9 @@ function showCard(e){ poke();
   const el = $('card'); if (!e){ el.style.display = 'none'; selected = null; return; }
   selected = e;
   const team = e.side === 'o' ? cur.p.team : cur.p.opp, upto = (t >= cur.T * .85) ? pi : pi - 1;
-  let h = '<b style="color:' + lite(colOf(team), .35) + '">' + e.name + '</b> &middot; ' + team + ' &middot; ' + (e.tag ? e.name : {QB: 'Quarterback', RB: 'Running back', WR1: 'Wide receiver', WR2: 'Wide receiver', WR3: 'Wide receiver', TE: 'Tight end', DL: 'Defensive line', LB: 'Linebacker', CB: 'Cornerback', S: 'Safety'}[e.role] || (e.role.startsWith('OL') ? 'Offensive line' : e.role));
+  let h = '<b style="color:' + lite(colOf(team), .35) + '">' + e.name + '</b> &middot; ' + team + ' &middot; ' + (e.tag ? e.name : (e.named && DPOS[(G.dpos || {})[e.name]]) || {QB: 'Quarterback', RB: 'Running back', WR1: 'Wide receiver', WR2: 'Wide receiver', WR3: 'Wide receiver', TE: 'Tight end', DL: 'Defensive line', LB: 'Linebacker', CB: 'Cornerback', S: 'Safety'}[e.role] || (e.role.startsWith('OL') ? 'Offensive line' : e.role));
   if (e.side === 'o' && !e.role.startsWith('OL')){ const L = lineFor(e.name, team, upto); h += L.length ? '<br>' + L.join('<br>') : '<br><span style="color:#8a93a3">No stats yet this game</span>'; }
+  if (e.side === 'd' && e.named){ const L = defLines(e.name, team, upto); if (L.length) h += '<br>' + L.join('<br>'); }
   el.innerHTML = h; el.style.display = 'block'; fit();
 }
 
@@ -2262,7 +2342,7 @@ function drawAction(tm){
     cx.fillStyle = lite(col, .38); cx.strokeStyle = 'rgba(0,0,0,.55)'; cx.lineWidth = 1; cx.beginPath(); cx.arc(sd * .24, 0, sd * .42, 0, 7); cx.fill(); cx.stroke();
     cx.strokeStyle = 'rgba(255,255,255,.75)'; cx.lineWidth = Math.max(1, sw * .06); cx.beginPath(); cx.arc(sd * .24, 0, sd * .42, -.7, .7); cx.stroke();
     cx.restore();
-    const jn = (isO && G.nums) ? G.nums[e.name] : null;
+    const jn = (G.nums && G.nums[e.name]) || (G.dnums && G.dnums[e.name]) || null;
     const lab = e.tag || (jn ? String(jn) : (isO ? (e.role.startsWith('OL') ? '' : e.role.replace(/[0-9]/g, '')) : e.role));
     if (lab){ cx.font = 'bold ' + Math.round(R * .8) + 'px system-ui'; cx.textAlign = 'center'; cx.textBaseline = 'middle'; cx.lineWidth = 3; cx.strokeStyle = 'rgba(0,0,0,.7)'; cx.strokeText(lab, a[0], a[1] + .5); cx.fillStyle = '#fff'; cx.fillText(lab, a[0], a[1] + .5); }
     if (selected === e){ cx.strokeStyle = '#4da3ff'; cx.lineWidth = 3; cx.beginPath(); cx.arc(a[0], a[1], R + 5, 0, 7); cx.stroke(); }
@@ -2270,6 +2350,13 @@ function drawAction(tm){
   // name tags on the players involved
   const tag = (e) => { if (!e || !e.name || e.name.length < 4 || e.side !== 'o' && false) return; const last = e.name.split(' ').slice(-1)[0]; cx.font = 'bold ' + Math.round(Math.max(11, R * .95)) + 'px system-ui'; cx.textAlign = 'center'; cx.textBaseline = 'alphabetic'; const w = cx.measureText(last).width + 8; cx.fillStyle = 'rgba(10,12,16,.8)'; cx.fillRect(e._sx - w / 2, e._sy - R - 17, w, 15); cx.fillStyle = '#fff'; cx.fillText(last, e._sx, e._sy - R - 5); };
   [cur.O.QB, cur.carrier && cur.carrier.side === 'o' ? cur.carrier : null, cur.route ? cur.route.ent : null].forEach(tag);
+  (cur.dchips || []).forEach(c => {
+    if (tm < c.t - 150 || c.e._sx === undefined) return;
+    const lab = c.txt + ' ' + lastN(c.e.name); cx.font = 'bold ' + Math.round(Math.max(11, R * .9)) + 'px system-ui'; cx.textAlign = 'center'; cx.textBaseline = 'alphabetic';
+    const w = cx.measureText(lab).width + 10, yy = c.e._sy + R + 4 + (c.row || 0) * 17;
+    cx.fillStyle = 'rgba(10,12,16,.88)'; cx.fillRect(c.e._sx - w / 2, yy, w, 16); cx.strokeStyle = colOf(cur.p.opp); cx.lineWidth = 1.5; cx.strokeRect(c.e._sx - w / 2, yy, w, 16);
+    cx.fillStyle = '#fff'; cx.fillText(lab, c.e._sx, yy + 12);
+  });
   // ball
   const b = S(bp[0], bp[1]), lift = bp[2] * ppy * .9;
   if (bp[2] > 0.05 || fxOn){ cx.fillStyle = 'rgba(0,0,0,.28)'; cx.beginPath(); cx.ellipse(b[0] + 2, b[1] + 2, R * .7, R * .38, 0, 0, 7); cx.fill(); }
@@ -2295,7 +2382,7 @@ function bannerFor(p){
 }
 function qtrLabel(p){ const m = Math.floor(p.clock / 60), s = p.clock % 60; return p.per + ' ' + m + ':' + String(s).padStart(2, '0'); }
 function refresh(){
-  const p = P[pi], done = (t >= cur.T * .85), tail = done ? p.text : '...';
+  const p = P[pi], done = (t >= cur.T * .85), tail = done ? p.text + (p.dt ? '<br><span style="color:#9fb4d8">' + p.dt + '.</span>' : '') : '...';
   $('scoreH').textContent = done ? p.hs : p.hs0; $('scoreA').textContent = done ? p.as : p.as0;
   $('mid').innerHTML = '<b>' + qtrLabel(p) + '</b><br>Play ' + (pi + 1) + ' of ' + NP;
   let sit = (p.at || '') + (p.type === 'kneel' ? ' - victory formation' : '');
@@ -2303,7 +2390,7 @@ function refresh(){
   const c = CUM[done ? pi + 1 : pi];
   let h = '<table><tr><th>Team stats so far</th><th>Plays</th><th>Yards</th><th>Pass</th><th>Rush</th><th>1st dn</th><th>TO</th></tr>';
   [AWAY, HOME].forEach(tm => { const x = c[tm]; h += '<tr><td style="color:' + lite(colOf(tm), .35) + ';font-weight:700">' + tm + '</td><td>' + x.plays + '</td><td>' + x.yds + '</td><td>' + x.pass + '</td><td>' + x.rush + '</td><td>' + x.first + '</td><td>' + x.to + '</td></tr>'; });
-  $('stats').innerHTML = h + '</table>';
+  $('stats').innerHTML = h + '</table>' + (G.real ? defTable(done ? pi : pi - 1) : '');
   $('slider').value = pi + 1;
   document.querySelectorAll('#list tr.row').forEach(r => { const i = +r.dataset.i; r.classList.toggle('cur', i === pi); r.classList.toggle('dim', i > pi); });
   const row = document.querySelector('#list tr.cur'); if (row){ const box = $('listbox'); const top = row.offsetTop, bot = top + row.offsetHeight; if (top < box.scrollTop + 30 || bot > box.scrollTop + box.clientHeight - 10) box.scrollTop = Math.max(0, top - 80); }
@@ -2526,7 +2613,7 @@ def field_payload(g, plays, prep, pre=0.0):
         posmap = {n: p for n, p, w in c["targets"]}
         posmap.update({n: p for n, p, w in c["runners"]})
         rost[t] = {"qb": c["qb"], "rb": c["order"].get("RB", []), "wr": c["order"].get("WR", []), "te": c["order"].get("TE", []), "pos": posmap}
-    keep = ("i", "d", "n", "team", "opp", "type", "down", "togo", "los", "to", "yds", "who", "tgt", "air", "first", "td", "key", "pick6", "per", "clock", "hs", "as", "hs0", "as0", "text", "at", "good", "dist")
+    keep = ("i", "d", "n", "team", "opp", "type", "down", "togo", "los", "to", "yds", "who", "tgt", "air", "first", "td", "key", "pick6", "per", "clock", "hs", "as", "hs0", "as0", "text", "at", "good", "dist", "dk", "dt")
     out = []
     for p in plays:
         q = {k: p.get(k) for k in keep}
@@ -2540,10 +2627,20 @@ def field_payload(g, plays, prep, pre=0.0):
     return {"home": h, "away": a, "hc": hc, "ac": ac, "plays": out, "wp": wp, "rost": rost}
 
 
-def build_field_html(g, prep, pre=0.0, plays=None, nums=None):
+def build_field_html(g, prep, pre=0.0, plays=None, nums=None, season=None):
     plays = plays if plays is not None else expand_game(g, prep)
     _pl = field_payload(g, plays, prep, pre)
-    _pl["nums"] = nums or {}
+    _pl["nums"] = dict(nums or {})
+    try:
+        if season:
+            _dp = def_pack(g["home"], g["away"], int(season), 0, None, _nfin_for(season))
+            if _dp:
+                for _k, _v in _dp.items():
+                    _pl[_k] = _v
+                for _n, _v in _dp.get("dnums", {}).items():
+                    _pl["nums"].setdefault(_n, _v)
+    except Exception:
+        pass
     data = json.dumps(_pl).replace("</", "<\\/")
     return FIELD_HTML.replace("__DATA__", data)
 
@@ -4859,6 +4956,283 @@ def real_plays(g, pbp, names, posmap):
     return out, series
 
 
+# =====================================================================
+# DEFENDERS: NAMES ON THE FIELD AND THEIR STATS (v17)
+# =====================================================================
+DEF_PREFIXES = ["solo_tackle_1", "solo_tackle_2", "assist_tackle_1", "assist_tackle_2", "assist_tackle_3", "assist_tackle_4", "tackle_for_loss_1", "tackle_for_loss_2",
+                "qb_hit_1", "qb_hit_2", "pass_defense_1", "pass_defense_2", "sack", "half_sack_1", "half_sack_2", "interception", "forced_fumble_player_1", "forced_fumble_player_2"]
+DEF_COLS = ["week", "defteam", "play_type", "play_id"]
+for _pre in DEF_PREFIXES:
+    DEF_COLS += [f"{_pre}_player_id", f"{_pre}_player_name"]
+DEF_COLS += [f"{_pre}_team" for _pre in ("solo_tackle_1", "solo_tackle_2", "assist_tackle_1", "assist_tackle_2", "assist_tackle_3", "assist_tackle_4", "forced_fumble_player_1", "forced_fumble_player_2")]
+for _c in DEF_COLS:
+    if _c not in RECAP_PBP_COLS:
+        RECAP_PBP_COLS.append(_c)
+
+_DEF_KINDS = ["solo", "ast", "sk", "tfl", "qbh", "int", "pd", "ff"]
+_DEF_SLOTS = [("solo_tackle_1", "solo", 1), ("solo_tackle_2", "solo", 1), ("assist_tackle_1", "ast", 1), ("assist_tackle_2", "ast", 1), ("assist_tackle_3", "ast", 1), ("assist_tackle_4", "ast", 1),
+              ("tackle_for_loss_1", "tfl", 1), ("tackle_for_loss_2", "tfl", 1), ("qb_hit_1", "qbh", 1), ("qb_hit_2", "qbh", 1), ("pass_defense_1", "pd", 1), ("pass_defense_2", "pd", 1),
+              ("sack", "sk", 1), ("half_sack_1", "sk", .5), ("half_sack_2", "sk", .5), ("interception", "int", 1), ("forced_fumble_player_1", "ff", 1), ("forced_fumble_player_2", "ff", 1)]
+_ST_TYPES = {"kickoff", "punt", "field_goal", "extra_point"}
+_DEF_GRP = {"DE": "DL", "DT": "DL", "NT": "DL", "DL": "DL", "LB": "LB", "ILB": "LB", "OLB": "LB", "MLB": "LB", "CB": "CB", "DB": "CB", "S": "S", "FS": "S", "SS": "S"}
+
+
+_FINE = {"LDE": "DE", "RDE": "DE", "LDT": "DT", "RDT": "DT", "NT": "NT", "WLB": "OLB", "SLB": "OLB", "MLB": "MLB", "LILB": "ILB", "RILB": "ILB", "LCB": "CB", "RCB": "CB", "NB": "CB", "FS": "FS", "SS": "SS"}
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def def_fine_pos(season):
+    """The rosters only say DL, LB or DB; the depth chart says end, tackle, linebacker type, corner or safety."""
+    try:
+        d = nfl.load_depth_charts([int(season)]).select(["gsis_id", "pos_abb"]).to_pandas()
+        d = d[d["pos_abb"].isin(list(_FINE)) & d["gsis_id"].notna()]
+        m = d.groupby("gsis_id")["pos_abb"].agg(lambda x: x.value_counts().index[0])
+        return {k: _FINE[v] for k, v in m.items()}
+    except Exception:
+        return {}
+
+
+def _empty_tally():
+    return pd.DataFrame(columns=["pid", "team", "name"] + _DEF_KINDS)
+
+
+def def_tally(df):
+    """One row per (player id, team) with solo and assisted tackles, sacks, tackles for loss, QB hits, interceptions, passes defended and forced fumbles."""
+    if df is None or len(df) == 0:
+        return _empty_tally()
+    st_play = df["play_type"].isin(_ST_TYPES).values if "play_type" in df.columns else np.zeros(len(df), dtype=bool)
+    parts = []
+    for pre, kind, val in _DEF_SLOTS:
+        idc, nmc, tmc = f"{pre}_player_id", f"{pre}_player_name", f"{pre}_team"
+        if idc not in df.columns:
+            continue
+        m = df[idc].notna().values
+        if not m.any():
+            continue
+        dt = df["defteam"].values[m] if "defteam" in df.columns else np.array([None] * int(m.sum()))
+        if tmc in df.columns:
+            tm = df[tmc].values[m]
+            team = np.where(pd.isna(tm), dt, tm)
+            keep = np.ones(int(m.sum()), dtype=bool)
+        else:
+            team = dt
+            keep = ~st_play[m]
+        name = df[nmc].values[m] if nmc in df.columns else np.array([None] * int(m.sum()))
+        x = pd.DataFrame({"pid": df[idc].values[m], "team": team, "name": name, "kind": kind, "val": val})
+        parts.append(x[keep])
+    if not parts:
+        return _empty_tally()
+    z = pd.concat(parts, ignore_index=True)
+    z["team"] = z["team"].replace(FIX)
+    names = z.dropna(subset=["name"]).groupby("pid")["name"].first()
+    t = z.pivot_table(index=["pid", "team"], columns="kind", values="val", aggfunc="sum", fill_value=0).reset_index()
+    for k in _DEF_KINDS:
+        if k not in t.columns:
+            t[k] = 0
+    t["name"] = t["pid"].map(names)
+    return t[["pid", "team", "name"] + _DEF_KINDS]
+
+
+def _involve(t):
+    return t["solo"] + t["ast"] + 2 * t["sk"] + 2 * t["tfl"] + t["qbh"] + 2 * t["pd"] + 3 * t["int"] + 2 * t["ff"]
+
+
+def _arrange_front(top):
+    """Defensive line slots left to right: end, tackle, tackle, end."""
+    ends = [x for x in top if x[0] == "DE"]
+    inner = [x for x in top if x[0] != "DE"]
+    order = ends[:2] + inner + ends[2:]
+    order = (order + [None] * 4)[:4]
+    return [order[0], order[2], order[3], order[1]]
+
+
+def _arrange_lb(top):
+    if not top:
+        return [None, None, None]
+    mid = next((x for x in top if x[0] != "OLB"), top[0])
+    rest = [x for x in top if x is not mid]
+    rest = (rest + [None, None])[:2]
+    return [rest[0], mid, rest[1]]
+
+
+def _norm_id(v):
+    return None if v is None or (isinstance(v, float) and pd.isna(v)) else str(v)
+
+
+@st.cache_data(show_spinner=False)
+def def_pack(home, away, season, week, game_id, nfin):
+    """Real defenders for the field animation: who lines up in each slot, their jersey numbers and their season stats.
+    A replay (game_id given) favours the players who showed up in that game's box score; a simulation uses the season so far."""
+    try:
+        season = int(season)
+        ros = load_rosters(season)
+        pbp = load_recap_pbp(season, nfin)
+        if ros is None or ros.empty or pbp is None or "week" not in pbp.columns:
+            return {}
+        replay = game_id is not None
+        if replay:
+            wk = int(week)
+            prior = def_tally(pbp[pbp["week"] < wk])
+            game = def_tally(pbp[pbp["game_id"] == game_id])
+        else:
+            wk = int(ros["week"].max())
+            prior = def_tally(pbp)
+            game = None
+        inj = load_injuries(season)
+        fine = def_fine_pos(season)
+        pack = {"dcast": {}, "dpos": {}, "dnums": {}, "dstat": {}, "dlbl": "Season before this game" if replay else "Season so far"}
+        r_all = ros[ros["week"] <= wk].sort_values("week").drop_duplicates("gsis_id", keep="last")
+        for team in (home, away):
+            outs = set()
+            try:
+                if inj is not None and len(inj):
+                    iw = wk if replay else int(inj[inj["team"] == team]["week"].max())
+                    outs = {k for k, v in inj_lookup(inj, team, iw).items() if v.get("status") in ("Out", "Doubtful")}
+            except Exception:
+                outs = set()
+            rt = r_all[r_all["team"] == team]
+            act = rt[rt["status"] == "ACT"]
+            rt = act if len(act) >= 30 else rt
+            pt = prior[prior["team"] == team]
+            sp = dict(zip(pt["pid"], _involve(pt))) if len(pt) else {}
+            if game is not None and len(game):
+                gt = game[game["team"] == team]
+                sg = dict(zip(gt["pid"], _involve(gt))) if len(gt) else {}
+            else:
+                sg = {}
+            cands = {"DL": [], "LB": [], "CB": [], "S": []}
+            for r in rt.itertuples(index=False):
+                ps = fine.get(r.gsis_id) or str(r.position)
+                grp = _DEF_GRP.get(ps)
+                if not grp or r.gsis_id in outs:
+                    continue
+                score = float(sp.get(r.gsis_id, 0)) * .25 + float(sg.get(r.gsis_id, 0)) * 3
+                if replay and not sg.get(r.gsis_id, 0):
+                    score *= .3
+                if score > 0:
+                    cands[grp].append((score, ps, str(r.full_name), r.jersey_number))
+            top = {g: [x[1:] for x in sorted(v, key=lambda z: -z[0])[:n]] for g, n, v in (("DL", 4, cands["DL"]), ("LB", 3, cands["LB"]), ("CB", 2, cands["CB"]), ("S", 2, cands["S"]))}
+            slots = {}
+            for k, x in zip(("DL1", "DL2", "DL3", "DL4"), _arrange_front(top["DL"])):
+                if x:
+                    slots[k] = x
+            for k, x in zip(("LB1", "LB2", "LB3"), _arrange_lb(top["LB"])):
+                if x:
+                    slots[k] = x
+            for k, x in zip(("CB1", "CB2"), (top["CB"] + [None, None])[:2]):
+                if x:
+                    slots[k] = x
+            for k, x in zip(("S1", "S2"), (top["S"] + [None, None])[:2]):
+                if x:
+                    slots[k] = x
+            pack["dcast"][team] = {k: v[1] for k, v in slots.items()}
+            for r in rt.itertuples(index=False):
+                ps = fine.get(r.gsis_id) or str(r.position)
+                if _DEF_GRP.get(ps) and r.full_name:
+                    pack["dpos"][str(r.full_name)] = ps
+                    jn = r.jersey_number
+                    if jn is not None and str(jn).replace(".0", "").isdigit():
+                        pack["dnums"][str(r.full_name)] = int(float(jn))
+            idn = dict(zip(rt["gsis_id"], rt["full_name"]))
+            st_ = {}
+            for r in pt.itertuples(index=False):
+                n = idn.get(r.pid) or r.name
+                if n:
+                    st_[str(n)] = [int(r.solo), int(r.ast), float(r.sk), int(r.tfl), int(r.qbh), int(r.int), int(r.pd), int(r.ff)]
+            pack["dstat"][team] = st_
+        return pack
+    except Exception:
+        return {}
+
+
+def def_id_names(season):
+    try:
+        ros = load_rosters(int(season))
+        return dict(zip(ros["gsis_id"], ros["full_name"]))
+    except Exception:
+        return {}
+
+
+def _mk_name(r, pre, idn):
+    pid = _norm_id(r.get(f"{pre}_player_id"))
+    if pid is None:
+        return None
+    n = idn.get(pid)
+    if n:
+        return str(n)
+    x = r.get(f"{pre}_player_name")
+    return None if x is None or (isinstance(x, float) and pd.isna(x)) else str(x)
+
+
+def _and_names(ns):
+    ns = [n for n in ns if n]
+    return ns[0] if len(ns) == 1 else (", ".join(ns[:-1]) + " and " + ns[-1] if ns else "")
+
+
+def play_marks(r, idn, q):
+    """What the play-by-play credits to the defense on one play: {tk, sk, tfl, qbh, pd, int, ff} and a short sentence."""
+    dk = {}
+    tk = []
+    for pre, w in (("solo_tackle_1", 1), ("solo_tackle_2", 1), ("assist_tackle_1", 0), ("assist_tackle_2", 0), ("assist_tackle_3", 0), ("assist_tackle_4", 0)):
+        n = _mk_name(r, pre, idn)
+        if n and n not in [x[0] for x in tk]:
+            tk.append([n, w])
+    sk = []
+    for pre, w in (("sack", 1), ("half_sack_1", .5), ("half_sack_2", .5)):
+        n = _mk_name(r, pre, idn)
+        if n and n not in [x[0] for x in sk]:
+            sk.append([n, w])
+    tfl = [n for n in (_mk_name(r, "tackle_for_loss_1", idn), _mk_name(r, "tackle_for_loss_2", idn)) if n]
+    qbh = [n for n in (_mk_name(r, "qb_hit_1", idn), _mk_name(r, "qb_hit_2", idn)) if n]
+    pdf = [n for n in (_mk_name(r, "pass_defense_1", idn), _mk_name(r, "pass_defense_2", idn)) if n]
+    it = _mk_name(r, "interception", idn)
+    ff = [n for n in (_mk_name(r, "forced_fumble_player_1", idn), _mk_name(r, "forced_fumble_player_2", idn)) if n]
+    for k, v in (("tk", tk), ("sk", sk), ("tfl", tfl), ("qbh", qbh), ("pd", pdf), ("int", it), ("ff", ff)):
+        if v:
+            dk[k] = v
+    ty = q.get("type")
+    txt = ""
+    if ty in ("sack", "fum") and sk:
+        txt = "Sacked by " + _and_names([x[0] for x in sk])
+    elif ty == "int" and it:
+        txt = "Intercepted by " + it
+    elif ty == "inc" and pdf:
+        txt = "Pass defended by " + _and_names(pdf)
+    elif ty in ("run", "pass", "fum") and tk and not q.get("td"):
+        solo = [x[0] for x in tk if x[1]]
+        who = _and_names(solo[:1] + [x[0] for x in tk if not x[1]][:2]) if solo else _and_names([x[0] for x in tk[:3]])
+        txt = ("Tackled for a loss by " if tfl else "Tackled by ") + who
+    if ty == "fum" and ff:
+        txt = (txt + ". " if txt else "") + "Fumble forced by " + _and_names(ff)
+    return dk, txt
+
+
+def add_defense_marks(plays, pg, season):
+    """Attach {dk, dt} to each real play, using the game's own play-by-play rows."""
+    idn = def_id_names(season)
+    rows = {}
+    for r in pg.to_dict("records"):
+        try:
+            rows[int(r["play_id"])] = r
+        except Exception:
+            pass
+    for q in plays:
+        if q.get("type") in ("run", "pass", "inc", "sack", "int", "fum", "twopt") and q.get("pid") in rows:
+            dk, txt = play_marks(rows[q["pid"]], idn, q)
+            if dk:
+                q["dk"] = dk
+            if txt:
+                q["dt"] = txt
+    return plays
+
+
+def _nfin_for(season):
+    try:
+        return int(sched[(sched["season"] == int(season)) & sched["home_score"].notna()].shape[0])
+    except Exception:
+        return 0
+
+
 def build_replay_html(g, pbp, names, posmap, nums=None, start_pid=None):
     """The same field animation, fed with what actually happened."""
     plays, wp = real_plays(g, pbp, names, posmap)
@@ -4866,6 +5240,12 @@ def build_replay_html(g, pbp, names, posmap, nums=None, start_pid=None):
         return None
     home, away = g["home_team"], g["away_team"]
     pg = pbp.reset_index(drop=True)
+    _season = None
+    try:
+        _season = int(g.get("season"))
+        add_defense_marks(plays, pg, _season)
+    except Exception:
+        pass
     cast = {}
     abbr_names = names
     for t in (home, away):
@@ -4885,7 +5265,17 @@ def build_replay_html(g, pbp, names, posmap, nums=None, start_pid=None):
     payload["wp"] = wp
     wxr = parse_weather(next((w for w in pg["weather"].dropna()), "") if "weather" in pg.columns else "", (pg["roof"].dropna().iloc[0] if "roof" in pg.columns and pg["roof"].notna().any() else g.get("roof")), _num(g.get("temp")), _num(g.get("wind")))
     payload["wx"] = wxr
-    payload["nums"] = nums or {}
+    payload["nums"] = dict(nums or {})
+    try:
+        if _season is not None and g.get("game_id"):
+            _dp = def_pack(home, away, _season, int(g["week"]), g.get("game_id"), _nfin_for(_season))
+            if _dp:
+                for _k, _v in _dp.items():
+                    payload[_k] = _v
+                for _n, _v in _dp.get("dnums", {}).items():
+                    payload["nums"].setdefault(_n, _v)
+    except Exception:
+        pass
     if start_pid is not None:
         ids = [k for k, p_ in enumerate(plays) if p_.get("pid") is not None and p_["pid"] >= start_pid]
         payload["start"] = ids[0] if ids else len(plays) - 1
@@ -8843,7 +9233,7 @@ else:
                 res.setdefault("fx", {}).pop("random", None)
         g_view, plays_view, vkey = game_view(res)
         st.caption(f"{a} @ {h}" + (" (OT)" if g_view["ot"] else "") + f" final: {a} {g_view['score'][a]}, {h} {g_view['score'][h]}. Tap a player for his stats.")
-        show_html(build_field_html(g_view, res["prep"], float(res["game"]["mu"][0] - res["game"]["mu"][1]), plays_view, jersey_numbers(ros_df, (h, a))), 1500)
+        show_html(build_field_html(g_view, res["prep"], float(res["game"]["mu"][0] - res["game"]["mu"][1]), plays_view, jersey_numbers(ros_df, (h, a)), latest), 1500)
     with tab_players:
         st.caption("Format: average (10th-90th percentile range). Based on each selected player's last 6 games played, scaled to the simulated score.")
         for t in (h, a):
